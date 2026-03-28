@@ -11,6 +11,7 @@ from voice_agent.stt_factory import build_stt
 
 def test_build_stt_explicit_faster(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VOICECODE_WHISPER_BACKEND", "faster")
+    monkeypatch.setenv("VOICECODE_WHISPER_DEVICE", "cpu")
     st = build_stt()
     assert st.provider == "faster-whisper"
 
@@ -31,6 +32,7 @@ def test_build_stt_defaults_follow_platform(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_build_stt_faster_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VOICECODE_WHISPER_BACKEND", "ctranslate2")
+    monkeypatch.setenv("VOICECODE_WHISPER_DEVICE", "cpu")
     st = build_stt()
     assert st.provider == "faster-whisper"
 

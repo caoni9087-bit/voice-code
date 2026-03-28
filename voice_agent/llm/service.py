@@ -27,6 +27,7 @@ from voice_agent.llm.speech_edge import (
     synthesize_speech_mp3,
 )
 from voice_agent.mlx_audio_config import use_mlx_for_http_tts_bridge
+from voice_agent.voicecode_dashboard_events import append_event
 
 logger = logging.getLogger("voice_agent.llm.service")
 
@@ -116,9 +117,33 @@ async def _passthrough_stream(request: ChatCompletionRequest) -> AsyncIterator[b
                 yield chunk
 
 
+def _last_user_message_preview(messages: list[ChatMessage]) -> str:
+    for m in reversed(messages):
+        if m.role != "user":
+            continue
+        c = m.content
+        if isinstance(c, str):
+            return c[:500]
+        return str(c)[:500]
+    return ""
+
+
 @app.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: Request, body: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
     _check_auth(request)
+
+    bridge_model = (
+        body.model
+        or os.environ.get("VOICECODE_DEFAULT_MODEL")
+        or os.environ.get("DOUBAO_TEXT_MODEL")
+        or "gpt-4o-mini"
+    )
+    append_event(
+        "llm_bridge_request",
+        model=str(bridge_model),
+        stream=bool(body.stream),
+        user_preview=_last_user_message_preview(body.messages),
+    )
 
     if os.environ.get("VOICECODE_PASSTHROUGH", "").lower() in ("1", "true", "yes"):
         if body.stream:
@@ -137,12 +162,7 @@ async def chat_completions(request: Request, body: ChatCompletionRequest) -> Str
         return JSONResponse(content=r.json(), status_code=r.status_code)
 
     provider = get_llm_provider()
-    model = (
-        body.model
-        or os.environ.get("VOICECODE_DEFAULT_MODEL")
-        or os.environ.get("DOUBAO_TEXT_MODEL")
-        or "gpt-4o-mini"
-    )
+    model = bridge_model
     abort = asyncio.Event()
     asyncio.create_task(_disconnect_watcher(request, abort))
 

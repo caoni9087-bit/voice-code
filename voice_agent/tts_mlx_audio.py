@@ -7,12 +7,9 @@ Env:
   VOICECODE_MLX_TTS_LANG_CODE: Kokoro lang code (default ``z`` = Mandarin)
   VOICECODE_MLX_TTS_SPEED: float speed (default ``1.0``)
 
-Concurrency: MLX/Kokoro ``generate`` and the underlying pipeline are **not** safe for
-parallel use from multiple threads. All synthesis runs on a **single daemon thread**
-fed by a FIFO :class:`queue.Queue` so only one job runs at a time (FastAPI workers,
-LiveKit ``asyncio.to_thread``, etc. all serialize through this queue). A
-``threading.Lock`` guards lazy model load on each :class:`MlxAudioTTS` instance as a
-secondary safeguard.
+Concurrency: STT and TTS share :data:`voice_agent.mlx_inference_lock.MLX_GPU_LOCK`
+around ``model.generate(...)`` only (not around I/O or model load). A per-instance
+lock still guards lazy Kokoro ``load_model``.
 """
 
 from __future__ import annotations
@@ -20,11 +17,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import queue
 import sys
 import threading
-from collections.abc import Callable
-from typing import TypeVar
 
 import numpy as np
 from livekit.agents import tts
@@ -32,9 +26,10 @@ from livekit.agents._exceptions import APIError
 from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
 from livekit.agents.utils import shortuuid
 
-logger = logging.getLogger("voice_agent.tts.mlx_audio")
+from voice_agent.mlx_inference_lock import MLX_GPU_LOCK
+from voice_agent.voicecode_dashboard_events import append_event
 
-T = TypeVar("T")
+logger = logging.getLogger("voice_agent.tts.mlx_audio")
 
 DEFAULT_MLX_TTS_MODEL = "mlx-community/Kokoro-82M-bf16"
 DEFAULT_MLX_TTS_VOICE = "zf_xiaobei"
@@ -57,54 +52,7 @@ def _patch_misaki_espeak_phonemizer_compat() -> None:
     EspeakWrapper.set_data_path = set_data_path  # type: ignore[method-assign]
 
 
-class _MlxTtsSerialQueue:
-    """FIFO queue + single consumer thread: one MLX synthesis at a time per process."""
-
-    def __init__(self) -> None:
-        self._q: queue.Queue[tuple[Callable[[], object], dict[str, object]]] = queue.Queue()
-        self._start_lock = threading.Lock()
-        self._thread: threading.Thread | None = None
-
-    def _consume(self) -> None:
-        while True:
-            fn, holder = self._q.get()
-            try:
-                holder["ok"] = fn()
-            except BaseException as e:
-                holder["exc"] = e
-            finally:
-                cast_done = holder.get("done")
-                if isinstance(cast_done, threading.Event):
-                    cast_done.set()
-                self._q.task_done()
-
-    def _ensure_started(self) -> None:
-        with self._start_lock:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(
-                target=self._consume,
-                daemon=True,
-                name="voicecode-mlx-tts-serial",
-            )
-            self._thread.start()
-
-    def run(self, fn: Callable[[], T]) -> T:
-        """Run ``fn`` on the serial MLX worker thread (FIFO order)."""
-        self._ensure_started()
-        done = threading.Event()
-        holder: dict[str, object] = {"done": done}
-        self._q.put((fn, holder))
-        done.wait()
-        if "exc" in holder:
-            raise holder["exc"]  # type: ignore[misc]
-        return holder["ok"]  # type: ignore[return-value]
-
-
-# One queue per process: LLM→TTS, HTTP /v1/audio/speech, and LiveKit worker all funnel here.
-_mlx_tts_serial = _MlxTtsSerialQueue()
-
-# Lazy load + first-time model init (defensive if _get_model is ever called off-queue).
+# Lazy Kokoro load (disk/HF); held outside MLX_GPU_LOCK — see mlx_inference_lock module doc.
 _mlx_tts_model_init_lock = threading.Lock()
 
 
@@ -211,10 +159,10 @@ class _MlxAudioChunkedStream(tts.ChunkedStream):
             return
 
         def _synth() -> tuple[bytes, int]:
-            def _inner() -> tuple[bytes, int]:
-                model = tts_self._get_model()
-                chunks: list[np.ndarray] = []
-                sr_out = tts_self._sample_rate
+            model = tts_self._get_model()
+            chunks: list[np.ndarray] = []
+            sr_out = tts_self._sample_rate
+            with MLX_GPU_LOCK:
                 for result in model.generate(
                     text=raw,
                     voice=tts_self._voice,
@@ -225,13 +173,19 @@ class _MlxAudioChunkedStream(tts.ChunkedStream):
                     sr_out = int(getattr(result, "sample_rate", sr_out))
                     arr = np.asarray(audio, dtype=np.float32).reshape(-1)
                     chunks.append(arr)
-                if not chunks:
-                    raise RuntimeError("mlx-audio TTS produced no audio")
-                wave = np.concatenate(chunks)
-                pcm = (wave * 32767.0).clip(-32768, 32767).astype(np.int16)
-                return pcm.tobytes(), sr_out
-
-            return _mlx_tts_serial.run(_inner)
+            if not chunks:
+                raise RuntimeError("mlx-audio TTS produced no audio")
+            wave = np.concatenate(chunks)
+            pcm = (wave * 32767.0).clip(-32768, 32767).astype(np.int16)
+            pcm_bytes = pcm.tobytes()
+            append_event(
+                "tts_synth_done",
+                backend="mlx-audio",
+                pcm_bytes=len(pcm_bytes),
+                sample_rate=int(sr_out),
+                text_len=len(raw),
+            )
+            return pcm_bytes, sr_out
 
         try:
             pcm_bytes, sr = await asyncio.to_thread(_synth)
@@ -260,11 +214,11 @@ async def synthesize_mlx_tts_to_wav_bytes(text: str) -> bytes:
     import wave
 
     def _pcm_and_sr() -> tuple[bytes, int]:
-        def _inner() -> tuple[bytes, int]:
-            tts = _get_http_mlx_tts()
-            model = tts._get_model()
-            chunks: list[np.ndarray] = []
-            sr_out = tts._sample_rate
+        tts = _get_http_mlx_tts()
+        model = tts._get_model()
+        chunks: list[np.ndarray] = []
+        sr_out = tts._sample_rate
+        with MLX_GPU_LOCK:
             for result in model.generate(
                 text=text.strip(),
                 voice=tts._voice,
@@ -273,13 +227,11 @@ async def synthesize_mlx_tts_to_wav_bytes(text: str) -> bytes:
             ):
                 sr_out = int(getattr(result, "sample_rate", sr_out))
                 chunks.append(np.asarray(result.audio, dtype=np.float32).reshape(-1))
-            if not chunks:
-                raise RuntimeError("mlx-audio TTS produced no audio")
-            wave_np = np.concatenate(chunks)
-            pcm = (wave_np * 32767.0).clip(-32768, 32767).astype(np.int16)
-            return pcm.tobytes(), sr_out
-
-        return _mlx_tts_serial.run(_inner)
+        if not chunks:
+            raise RuntimeError("mlx-audio TTS produced no audio")
+        wave_np = np.concatenate(chunks)
+        pcm = (wave_np * 32767.0).clip(-32768, 32767).astype(np.int16)
+        return pcm.tobytes(), sr_out
 
     pcm_bytes, sr = await asyncio.to_thread(_pcm_and_sr)
     buf = io.BytesIO()

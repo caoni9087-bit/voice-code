@@ -37,6 +37,7 @@ uv sync
 uv run python main.py dev
 uv run python llm_server.py   # 另开终端：OpenAI 兼容 LLM/TTS 桥
 # 或一键：bash scripts/start_voicecode_stack.sh
+# 可视化管线事件：bash scripts/start_dashboard.sh  → http://127.0.0.1:3090
 ```
 """
 
@@ -60,8 +61,14 @@ from livekit.agents.voice.events import UserInputTranscribedEvent
 from livekit.plugins import openai, silero
 from livekit.rtc import TrackKind, TrackSource
 
+from livekit.agents.llm import ChatMessage
+from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItemAddedEvent
+
+from voice_agent.session_userdata import VoicecodeSessionUserdata
 from voice_agent.stt_factory import build_stt
 from voice_agent.tts_factory import build_tts
+from voice_agent.tts_language_routing import LanguageAwareTTS
+from voice_agent.voicecode_dashboard_events import append_event
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("voicecode.main")
@@ -69,6 +76,8 @@ logger = logging.getLogger("voicecode.main")
 SYSTEM_INSTRUCTIONS = (
     "你是一个居住在北京家里的智能助手，正在通过语音与远在上海的主人交谈。"
     "语气要自然、亲切、简洁，不要说废话。"
+    "请始终使用用户当前说话所使用的语言来回答（例如用户说英语则用英语回复，说中文则用中文回复）；"
+    "若用户混用多种语言，以用户最后一句的主要语言为准。"
 )
 
 
@@ -109,13 +118,24 @@ def _register_room_pipeline_logging(ctx: JobContext) -> None:
             participant.identity,
             participant.sid,
         )
+        append_event(
+            "participant_connected",
+            identity=str(participant.identity),
+            sid=str(participant.sid),
+        )
 
     @room.on("participant_disconnected")
     def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        reason = getattr(participant, "disconnect_reason", None)
         logger.info(
             "[voicecode][room] participant_disconnected identity=%s reason=%s",
             participant.identity,
-            getattr(participant, "disconnect_reason", None),
+            reason,
+        )
+        append_event(
+            "participant_disconnected",
+            identity=str(participant.identity),
+            reason=str(reason) if reason is not None else None,
         )
 
     @room.on("track_published")
@@ -146,6 +166,13 @@ def _register_room_pipeline_logging(ctx: JobContext) -> None:
                 publication.sid,
                 publication.muted,
             )
+            append_event(
+                "audio_subscribed_stt",
+                identity=str(participant.identity),
+                track_sid=str(track.sid),
+                pub_sid=str(publication.sid),
+                muted=bool(publication.muted),
+            )
         else:
             logger.info(
                 "[voicecode][media] remote track_subscribed identity=%s kind=%s pub_sid=%s",
@@ -155,15 +182,25 @@ def _register_room_pipeline_logging(ctx: JobContext) -> None:
             )
 
 
-def _make_stt_handler() -> Callable[[UserInputTranscribedEvent], None]:
+def _make_stt_handler(
+    userdata: VoicecodeSessionUserdata,
+) -> Callable[[UserInputTranscribedEvent], None]:
     transcript_path = os.environ.get("VOICECODE_STT_TRANSCRIPT_FILE")
     webhook = os.environ.get("VOICECODE_STT_WEBHOOK_URL")
 
     def _on_user_input_transcribed(ev: UserInputTranscribedEvent) -> None:
         if not ev.is_final:
             return
+        if ev.language is not None:
+            userdata.last_user_language = str(ev.language)
+            logger.info("[voicecode][lang] session user language=%s", userdata.last_user_language)
         text = ev.transcript
         logger.info("[voicecode][STT] %s", text)
+        append_event(
+            "stt_final",
+            text=text[:8000],
+            language=str(ev.language) if ev.language is not None else None,
+        )
         if transcript_path:
             try:
                 with open(transcript_path, "a", encoding="utf-8") as f:
@@ -179,12 +216,33 @@ def _make_stt_handler() -> Callable[[UserInputTranscribedEvent], None]:
     return _on_user_input_transcribed
 
 
+def _on_conversation_item_dashboard(ev: ConversationItemAddedEvent) -> None:
+    item = ev.item
+    if isinstance(item, ChatMessage):
+        text = item.text_content or ""
+        append_event(
+            "conversation_item",
+            role=str(item.role),
+            text=text[:8000],
+        )
+
+
+def _on_agent_state_dashboard(ev: AgentStateChangedEvent) -> None:
+    append_event("agent_state", old_state=ev.old_state, new_state=ev.new_state)
+
+
 async def entrypoint(ctx: JobContext) -> None:
     logger.info(
         "[voicecode][room] job starting job_id=%s room=%s room_sid=%s",
         ctx.job.id,
         ctx.job.room.name,
         ctx.job.room.sid,
+    )
+    append_event(
+        "room_job_start",
+        job_id=str(ctx.job.id),
+        room=str(ctx.job.room.name),
+        room_sid=str(ctx.job.room.sid),
     )
     _register_room_pipeline_logging(ctx)
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
@@ -193,6 +251,11 @@ async def entrypoint(ctx: JobContext) -> None:
         ctx.room.local_participant.identity,
         len(ctx.room.remote_participants),
     )
+    append_event(
+        "agent_connected",
+        local_identity=str(ctx.room.local_participant.identity),
+        remote_participants=len(ctx.room.remote_participants),
+    )
     # ``participant_connected`` only fires for joins *after* handlers are registered; if the user
     # entered before the agent, enumerate existing remotes so logs still show who is in the room.
     for _ident, rp in ctx.room.remote_participants.items():
@@ -200,6 +263,11 @@ async def entrypoint(ctx: JobContext) -> None:
             "[voicecode][room] remote already in room identity=%s sid=%s",
             rp.identity,
             rp.sid,
+        )
+        append_event(
+            "user_in_room",
+            identity=str(rp.identity),
+            sid=str(rp.sid),
         )
 
     vad = silero.VAD.load()
@@ -220,7 +288,8 @@ async def entrypoint(ctx: JobContext) -> None:
         api_key=api_key,
         base_url=base_url,
     )
-    tts = build_tts()
+    userdata = VoicecodeSessionUserdata()
+    tts = LanguageAwareTTS(build_tts(), userdata)
 
     agent = Agent(
         instructions=SYSTEM_INSTRUCTIONS,
@@ -236,8 +305,12 @@ async def entrypoint(ctx: JobContext) -> None:
 
     session = AgentSession(
         preemptive_generation=True,
+        userdata=userdata,
     )
-    session.on("user_input_transcribed", _make_stt_handler())
+    session.on("user_input_transcribed", _make_stt_handler(userdata))
+    session.on("conversation_item_added", _on_conversation_item_dashboard)
+    session.on("agent_state_changed", _on_agent_state_dashboard)
+    append_event("pipeline_start", message="VAD → STT → LLM → TTS")
     logger.info("[voicecode][room] starting AgentSession (VAD → STT → LLM → TTS)")
     await session.start(agent, room=ctx.room)
 

@@ -7,7 +7,7 @@ Env:
   VOICECODE_WHISPER_MODEL: default ``large-v3-turbo`` (~1.55B INT8, ~1.5GB on disk)
   VOICECODE_WHISPER_COMPUTE_TYPE: default ``int8`` (quantized; ~3–4GB VRAM per stream on GPU)
   VOICECODE_WHISPER_DEVICE: default ``cuda`` (Linux GPU). Apple Silicon: set ``mps`` — mapped to ``cpu`` (CTranslate2 has no MPS; INT8 CPU on M-series is used).
-  VOICECODE_WHISPER_LANGUAGE: e.g. `zh` (default `zh`)
+  VOICECODE_WHISPER_LANGUAGE: optional; unset / empty / ``auto`` → auto-detect. Else ISO 639-1 (e.g. ``zh``).
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import is_given
 
 from voice_agent.stt_audio import frames_to_mono_float32
+from voice_agent.stt_language import language_code_for_speech_event, parse_whisper_language_env
 
 logger = logging.getLogger("voice_agent.stt.faster_whisper")
 
@@ -82,7 +83,7 @@ class FasterWhisperSTT(stt.STT):
         )
         raw_device = device or os.environ.get("VOICECODE_WHISPER_DEVICE", DEFAULT_WHISPER_DEVICE)
         self._device = resolve_whisper_device_for_ctranslate2(raw_device)
-        self._language = language or os.environ.get("VOICECODE_WHISPER_LANGUAGE", "zh")
+        self._language = language if language is not None else parse_whisper_language_env()
 
         if whisper_model is not None:
             self._model = whisper_model
@@ -118,9 +119,10 @@ class FasterWhisperSTT(stt.STT):
         audio = frames_to_mono_float32(buffer, target_sr=16000)
         if audio.size == 0:
             logger.info("[voicecode][stt] faster-whisper skip empty buffer")
+            tag = language_code_for_speech_event(None, lang)
             return SpeechEvent(
                 type=SpeechEventType.FINAL_TRANSCRIPT,
-                alternatives=[SpeechData(language=LanguageCode(lang), text="")],
+                alternatives=[SpeechData(language=LanguageCode(tag), text="")],
             )
 
         dur_s = float(audio.size) / 16000.0
@@ -128,28 +130,32 @@ class FasterWhisperSTT(stt.STT):
             "[voicecode][stt] faster-whisper dispatch samples=%d duration_s=%.3f lang=%s",
             int(audio.size),
             dur_s,
-            lang,
+            lang or "auto",
         )
 
-        def _run() -> str:
-            segments, _info = self._model.transcribe(
+        def _run() -> tuple[str, str | None]:
+            segments, info = self._model.transcribe(
                 audio,
                 language=lang or None,
                 beam_size=5,
                 vad_filter=True,
             )
-            return "".join(s.text for s in segments).strip()
+            text = "".join(s.text for s in segments).strip()
+            detected = getattr(info, "language", None)
+            return text, detected if isinstance(detected, str) else None
 
-        text = await asyncio.to_thread(_run)
+        text, detected = await asyncio.to_thread(_run)
+        tag = language_code_for_speech_event(detected, lang)
         preview = text[:120] + ("…" if len(text) > 120 else "")
         logger.info(
-            "[voicecode][stt] faster-whisper done chars=%d text=%r",
+            "[voicecode][stt] faster-whisper done chars=%d language=%s text=%r",
             len(text),
+            tag,
             preview,
         )
         return SpeechEvent(
             type=SpeechEventType.FINAL_TRANSCRIPT,
-            alternatives=[SpeechData(language=LanguageCode(lang), text=text)],
+            alternatives=[SpeechData(language=LanguageCode(tag), text=text)],
         )
 
     async def aclose(self) -> None:

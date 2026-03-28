@@ -16,3 +16,8 @@ wheels/
 
 # start_voicecode_stack.sh logs & pid files
 .logs/
+
+# Next.js dashboard (voicecode/dashboard)
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
