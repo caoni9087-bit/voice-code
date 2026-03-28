@@ -36,8 +36,10 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 uv sync
 uv run python main.py dev
 uv run python llm_server.py   # 另开终端：OpenAI 兼容 LLM/TTS 桥
-# 或一键：bash scripts/start_voicecode_stack.sh
-# 可视化管线事件：bash scripts/start_dashboard.sh  → http://127.0.0.1:3090
+# 或一键（LiveKit Docker + llm_server + agent；不含 dashboard）：
+#   bash scripts/start_voicecode_stack.sh
+#   bash scripts/stop_voicecode_stack.sh
+# dashboard 独立：bash scripts/start_dashboard.sh  → http://127.0.0.1:3090
 ```
 """
 
