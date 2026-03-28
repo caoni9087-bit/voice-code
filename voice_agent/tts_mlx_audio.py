@@ -1,0 +1,186 @@
+"""
+Text-to-speech via ``mlx-audio`` (e.g. Kokoro on Apple Silicon).
+
+Env:
+  VOICECODE_MLX_TTS_MODEL: Hugging Face repo (default ``mlx-community/Kokoro-82M-bf16``)
+  VOICECODE_MLX_TTS_VOICE: Kokoro voice id (default ``zf_xiaobei``)
+  VOICECODE_MLX_TTS_LANG_CODE: Kokoro lang code (default ``z`` = Mandarin)
+  VOICECODE_MLX_TTS_SPEED: float speed (default ``1.0``)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+
+import numpy as np
+from livekit.agents import tts
+from livekit.agents._exceptions import APIError
+from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
+from livekit.agents.utils import shortuuid
+
+logger = logging.getLogger("voice_agent.tts.mlx_audio")
+
+DEFAULT_MLX_TTS_MODEL = "mlx-community/Kokoro-82M-bf16"
+DEFAULT_MLX_TTS_VOICE = "zf_xiaobei"
+DEFAULT_MLX_TTS_LANG_CODE = "z"
+
+
+class MlxAudioTTS(tts.TTS):
+    def __init__(
+        self,
+        *,
+        model_id: str | None = None,
+        voice: str | None = None,
+        lang_code: str | None = None,
+        speed: float | None = None,
+    ) -> None:
+        if sys.platform != "darwin":
+            raise RuntimeError("mlx-audio TTS only runs on macOS (Apple Silicon).")
+        try:
+            import mlx_audio  # noqa: F401
+        except ImportError as e:
+            raise RuntimeError("mlx-audio is not installed. Run: uv sync --extra mlx") from e
+
+        self._model_id = model_id or os.environ.get(
+            "VOICECODE_MLX_TTS_MODEL",
+            DEFAULT_MLX_TTS_MODEL,
+        )
+        self._voice = voice or os.environ.get("VOICECODE_MLX_TTS_VOICE", DEFAULT_MLX_TTS_VOICE)
+        self._lang_code = lang_code or os.environ.get(
+            "VOICECODE_MLX_TTS_LANG_CODE",
+            DEFAULT_MLX_TTS_LANG_CODE,
+        )
+        self._speed = speed if speed is not None else float(os.environ.get("VOICECODE_MLX_TTS_SPEED", "1.0"))
+        self._tts_model = None
+        self._sample_rate = 24000
+
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False, aligned_transcript=False),
+            sample_rate=self._sample_rate,
+            num_channels=1,
+        )
+        logger.info(
+            "mlx-audio TTS model=%s voice=%s lang_code=%s",
+            self._model_id,
+            self._voice,
+            self._lang_code,
+        )
+
+    def _get_model(self):
+        if self._tts_model is None:
+            from mlx_audio.tts.utils import load_model
+
+            self._tts_model = load_model(self._model_id)
+            sr = getattr(getattr(self._tts_model, "config", None), "sample_rate", None)
+            if isinstance(sr, int) and sr > 0:
+                self._sample_rate = sr
+        return self._tts_model
+
+    @property
+    def model(self) -> str:
+        return f"mlx-audio-tts:{self._model_id}"
+
+    @property
+    def provider(self) -> str:
+        return "mlx-audio"
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> tts.ChunkedStream:
+        return _MlxAudioChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+
+
+class _MlxAudioChunkedStream(tts.ChunkedStream):
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        tts_self: MlxAudioTTS = self._tts  # type: ignore[assignment]
+        raw = self.input_text.strip()
+        if not raw:
+            output_emitter.initialize(
+                request_id=shortuuid(),
+                sample_rate=tts_self.sample_rate,
+                num_channels=tts_self.num_channels,
+                mime_type="audio/pcm",
+                stream=False,
+            )
+            samples = tts_self.sample_rate // 100
+            output_emitter.push(b"\x00\x00" * samples * tts_self.num_channels)
+            output_emitter.flush()
+            return
+
+        def _synth() -> tuple[bytes, int]:
+            model = tts_self._get_model()
+            chunks: list[np.ndarray] = []
+            sr_out = tts_self._sample_rate
+            for result in model.generate(
+                text=raw,
+                voice=tts_self._voice,
+                lang_code=tts_self._lang_code,
+                speed=tts_self._speed,
+            ):
+                audio = result.audio
+                sr_out = int(getattr(result, "sample_rate", sr_out))
+                arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+                chunks.append(arr)
+            if not chunks:
+                raise RuntimeError("mlx-audio TTS produced no audio")
+            wave = np.concatenate(chunks)
+            pcm = (wave * 32767.0).clip(-32768, 32767).astype(np.int16)
+            return pcm.tobytes(), sr_out
+
+        try:
+            pcm_bytes, sr = await asyncio.to_thread(_synth)
+        except Exception as e:
+            logger.exception("mlx-audio TTS failed")
+            raise APIError(f"mlx-audio TTS failed: {e}") from e
+
+        tts_self._sample_rate = sr
+        output_emitter.initialize(
+            request_id=shortuuid(),
+            sample_rate=sr,
+            num_channels=tts_self.num_channels,
+            mime_type="audio/pcm",
+            stream=False,
+        )
+        output_emitter.push(pcm_bytes)
+        output_emitter.flush()
+
+    async def aclose(self) -> None:
+        await super().aclose()
+
+
+async def synthesize_mlx_tts_to_wav_bytes(text: str) -> bytes:
+    """HTTP bridge: full WAV file bytes (same Kokoro settings as :class:`MlxAudioTTS`)."""
+    import io
+    import wave
+
+    tts = MlxAudioTTS()
+
+    def _pcm_and_sr() -> tuple[bytes, int]:
+        model = tts._get_model()
+        chunks: list[np.ndarray] = []
+        sr_out = tts._sample_rate
+        for result in model.generate(
+            text=text.strip(),
+            voice=tts._voice,
+            lang_code=tts._lang_code,
+            speed=tts._speed,
+        ):
+            sr_out = int(getattr(result, "sample_rate", sr_out))
+            chunks.append(np.asarray(result.audio, dtype=np.float32).reshape(-1))
+        if not chunks:
+            raise RuntimeError("mlx-audio TTS produced no audio")
+        wave_np = np.concatenate(chunks)
+        pcm = (wave_np * 32767.0).clip(-32768, 32767).astype(np.int16)
+        return pcm.tobytes(), sr_out
+
+    pcm_bytes, sr = await asyncio.to_thread(_pcm_and_sr)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()

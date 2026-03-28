@@ -1,0 +1,273 @@
+"""
+HTTP LLM service: OpenAI-compatible `/v1/chat/completions`, `/v1/audio/speech` (Edge TTS or mlx-audio WAV on macOS), plus normalized streams.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from voice_agent.llm.events import NormalizedEvent
+from voice_agent.llm.openai_bridge import normalized_to_openai_json, normalized_to_openai_sse
+from voice_agent.llm.providers.base import StreamChatParams
+from voice_agent.llm.providers.factory import get_llm_provider
+from voice_agent.llm.speech_edge import (
+    resolve_edge_voice,
+    speed_to_edge_rate,
+    synthesize_speech_mp3,
+)
+from voice_agent.mlx_audio_config import use_mlx_audio_stack
+
+logger = logging.getLogger("voice_agent.llm.service")
+
+app = FastAPI(title="Voicecode LLM bridge", version="0.1.0")
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str | list[dict[str, Any]]
+
+
+class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=(), extra="allow")
+
+    model: str | None = None
+    messages: list[ChatMessage]
+    stream: bool = False
+    session_id: str | None = Field(None, description="Bridge session id")
+    resume: str | None = Field(None, description="Resume id for Cursor agent --resume")
+    working_directory: str | None = None
+    temperature: float | None = None
+
+
+class SpeechRequest(BaseModel):
+    """Subset of OpenAI `Create speech` request; synthesis uses Edge TTS."""
+
+    model_config = ConfigDict(protected_namespaces=(), extra="allow")
+
+    model: str | None = Field(None, description="Ignored; Edge TTS does not use OpenAI model ids")
+    input: str = Field(..., description="Text to synthesize")
+    voice: str | None = Field(None, description="OpenAI voice id or full Edge neural voice id")
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
+    speed: float | None = Field(1.0, description="OpenAI speed 0.25–4.0, mapped to Edge rate")
+
+
+def _messages_to_payload(messages: list[ChatMessage]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        c: Any = m.content
+        if isinstance(c, list):
+            c = " ".join(
+                str(x.get("text", x)) if isinstance(x, dict) else str(x) for x in c
+            )
+        out.append({"role": m.role, "content": c})
+    return out
+
+
+def _check_auth(request: Request) -> None:
+    expected = os.environ.get("VOICECODE_API_KEY")
+    if not expected:
+        return
+    auth = request.headers.get("authorization") or ""
+    if auth != f"Bearer {expected}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+async def _disconnect_watcher(request: Request, abort: asyncio.Event) -> None:
+    while True:
+        if await request.is_disconnected():
+            abort.set()
+            return
+        await asyncio.sleep(0.2)
+
+
+async def _passthrough_stream(request: ChatCompletionRequest) -> AsyncIterator[bytes]:
+    base = (os.environ.get("VOICECODE_UPSTREAM_BASE_URL") or "").rstrip("/")
+    if not base:
+        err = json.dumps({"error": "VOICECODE_UPSTREAM_BASE_URL required for passthrough"}).encode()
+        yield err + b"\n"
+        return
+    key = os.environ.get("VOICECODE_UPSTREAM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+    body = request.model_dump(exclude_none=True)
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        async with client.stream("POST", f"{base}/chat/completions", headers=headers, json=body) as resp:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+
+
+@app.post("/v1/chat/completions", response_model=None)
+async def chat_completions(request: Request, body: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
+    _check_auth(request)
+
+    if os.environ.get("VOICECODE_PASSTHROUGH", "").lower() in ("1", "true", "yes"):
+        if body.stream:
+            return StreamingResponse(
+                _passthrough_stream(body),
+                media_type="text/event-stream",
+            )
+        base = (os.environ.get("VOICECODE_UPSTREAM_BASE_URL") or "").rstrip("/")
+        key = os.environ.get("VOICECODE_UPSTREAM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=body.model_dump(exclude_none=True),
+            )
+        return JSONResponse(content=r.json(), status_code=r.status_code)
+
+    provider = get_llm_provider()
+    model = body.model or os.environ.get("VOICECODE_DEFAULT_MODEL") or "gpt-4o-mini"
+    abort = asyncio.Event()
+    asyncio.create_task(_disconnect_watcher(request, abort))
+
+    params = StreamChatParams(
+        messages=_messages_to_payload(body.messages),
+        model=body.model,
+        session_id=body.session_id or "default",
+        resume=body.resume,
+        working_directory=body.working_directory,
+        stream=body.stream,
+        abort_event=abort,
+    )
+
+    async def gen_norm() -> AsyncIterator[NormalizedEvent]:
+        async for ev in provider.stream_chat(params):
+            yield ev
+
+    if body.stream:
+
+        async def openai_bytes() -> AsyncIterator[bytes]:
+            async for line in normalized_to_openai_sse(gen_norm(), model=model):
+                yield line.encode()
+
+        return StreamingResponse(openai_bytes(), media_type="text/event-stream")
+
+    result = await normalized_to_openai_json(gen_norm(), model=model)
+    return JSONResponse(content=result)
+
+
+@app.post("/v1/voicecode/stream")
+async def normalized_stream(request: Request, body: ChatCompletionRequest) -> StreamingResponse:
+    """Normalized events: default SSE; use `Accept: application/x-ndjson` for NDJSON lines."""
+    _check_auth(request)
+
+    provider = get_llm_provider()
+    abort = asyncio.Event()
+    asyncio.create_task(_disconnect_watcher(request, abort))
+
+    params = StreamChatParams(
+        messages=_messages_to_payload(body.messages),
+        model=body.model,
+        session_id=body.session_id or "default",
+        resume=body.resume,
+        working_directory=body.working_directory,
+        stream=True,
+        abort_event=abort,
+    )
+    accept = request.headers.get("accept", "")
+    ndjson = "ndjson" in accept.lower()
+
+    async def sse_body() -> AsyncIterator[bytes]:
+        async for ev in provider.stream_chat(params):
+            if ndjson:
+                yield (ev.to_ndjson_line()).encode()
+            else:
+                yield ev.to_sse_line().encode()
+
+    media = "application/x-ndjson" if ndjson else "text/event-stream"
+    return StreamingResponse(sse_body(), media_type=media)
+
+
+@app.post("/v1/audio/speech", response_model=None)
+async def create_speech(request: Request, body: SpeechRequest) -> Response:
+    """OpenAI-compatible TTS: Edge MP3 by default; mlx-audio stack returns WAV on macOS."""
+    _check_auth(request)
+
+    text = body.input.strip()
+    if not text:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "input must be non-empty",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    if use_mlx_audio_stack():
+        from voice_agent.tts_mlx_audio import synthesize_mlx_tts_to_wav_bytes
+
+        if body.response_format not in ("wav", "mp3"):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": (
+                            f"response_format {body.response_format!r} is not supported with mlx-audio; "
+                            "use wav (recommended) or mp3 (same as wav for this bridge)."
+                        ),
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        try:
+            wav = await synthesize_mlx_tts_to_wav_bytes(text)
+        except Exception as e:
+            logger.exception("mlx-audio TTS failed")
+            raise HTTPException(
+                status_code=502,
+                detail={"error": {"message": str(e), "type": "tts_error"}},
+            ) from e
+        return Response(
+            content=wav,
+            media_type="audio/wav",
+            headers={"Content-Disposition": 'attachment; filename="speech.wav"'},
+        )
+
+    if body.response_format != "mp3":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": (
+                        f"response_format {body.response_format!r} is not supported; "
+                        "this bridge returns MP3 from Edge TTS (use mp3)."
+                    ),
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    voice = resolve_edge_voice(body.voice)
+    rate = speed_to_edge_rate(body.speed)
+
+    try:
+        audio = await synthesize_speech_mp3(text=text, voice=voice, rate=rate)
+    except Exception as e:
+        logger.exception("edge-tts failed")
+        raise HTTPException(
+            status_code=502,
+            detail={"error": {"message": str(e), "type": "tts_error"}},
+        ) from e
+
+    return Response(
+        content=audio,
+        media_type="audio/mpeg",
+        headers={"Content-Disposition": 'attachment; filename="speech.mp3"'},
+    )
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
