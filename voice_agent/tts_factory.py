@@ -13,6 +13,7 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+from livekit.agents.tts import FallbackAdapter
 from livekit.plugins import openai
 
 from voice_agent.mlx_audio_config import use_mlx_audio_stack
@@ -35,19 +36,27 @@ def _should_use_remote_openai_tts() -> bool:
     return False
 
 
-def build_tts() -> EdgeTTS | openai.TTS | MlxAudioTTS:
+def build_tts() -> EdgeTTS | openai.TTS | MlxAudioTTS | FallbackAdapter:
     """Return TTS backend; on macOS, mlx-audio when ``use_mlx_audio_stack()`` (default backend is mlx there)."""
     if use_mlx_audio_stack():
         from voice_agent.tts_mlx_audio import MlxAudioTTS
 
-        return MlxAudioTTS()
+        mlx = MlxAudioTTS()
+        edge = EdgeTTS()
+        logger.info(
+            "TTS: mlx-audio (Kokoro) primary, Edge TTS fallback on error (livekit.agents.tts.FallbackAdapter)"
+        )
+        return FallbackAdapter(
+            [mlx, edge],
+            sample_rate=max(mlx.sample_rate, edge.sample_rate),
+        )
 
     backend = (os.environ.get("VOICECODE_TTS_BACKEND") or "edge").lower().strip()
     if backend == "openai" and _should_use_remote_openai_tts():
         tts_model = os.environ.get("VOICECODE_TTS_MODEL", "gpt-4o-mini-tts")
         tts_voice = os.environ.get("VOICECODE_TTS_VOICE", "ash")
         api_key = os.environ.get("OPENAI_API_KEY", "sk-local")
-        base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8090/v1")
+        base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8099/v1")
         tts_base = os.environ.get("VOICECODE_TTS_BASE_URL") or base_url
         return openai.TTS(
             model=tts_model,

@@ -28,6 +28,22 @@ DEFAULT_MLX_TTS_VOICE = "zf_xiaobei"
 DEFAULT_MLX_TTS_LANG_CODE = "z"
 
 
+def _patch_misaki_espeak_phonemizer_compat() -> None:
+    """misaki 0.9 calls ``EspeakWrapper.set_data_path``; phonemizer 3.x removed it (path comes from the library)."""
+    try:
+        from phonemizer.backend.espeak.wrapper import EspeakWrapper
+    except ImportError:
+        return
+    if hasattr(EspeakWrapper, "set_data_path"):
+        return
+
+    @classmethod
+    def set_data_path(cls, path: str) -> None:
+        _ = path
+
+    EspeakWrapper.set_data_path = set_data_path  # type: ignore[method-assign]
+
+
 class MlxAudioTTS(tts.TTS):
     def __init__(
         self,
@@ -39,6 +55,7 @@ class MlxAudioTTS(tts.TTS):
     ) -> None:
         if sys.platform != "darwin":
             raise RuntimeError("mlx-audio TTS only runs on macOS (Apple Silicon).")
+        _patch_misaki_espeak_phonemizer_compat()
         try:
             import mlx_audio  # noqa: F401
         except ImportError as e:
@@ -71,6 +88,7 @@ class MlxAudioTTS(tts.TTS):
 
     def _get_model(self):
         if self._tts_model is None:
+            _patch_misaki_espeak_phonemizer_compat()
             from mlx_audio.tts.utils import load_model
 
             self._tts_model = load_model(self._model_id)

@@ -1,4 +1,4 @@
-"""Run the HTTP LLM bridge (FastAPI). Default: http://0.0.0.0:8090"""
+"""Run the HTTP LLM bridge (FastAPI). Default: http://0.0.0.0:8099"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ load_dotenv()
 
 if __name__ == "__main__":
     host = os.environ.get("VOICECODE_HTTP_HOST", "0.0.0.0")
-    port = int(os.environ.get("VOICECODE_HTTP_PORT", "8090"))
+    port = int(os.environ.get("VOICECODE_HTTP_PORT", "8099"))
     uvicorn.run(
         "voice_agent.llm.service:app",
         host=host,

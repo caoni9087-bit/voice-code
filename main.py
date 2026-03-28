@@ -3,24 +3,26 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 
 ## LiveKit credentials (required)
 
-- ``LIVEKIT_URL`` — e.g. ``ws://192.168.1.127:7880``
+- ``LIVEKIT_URL`` — Worker 连接 LiveKit，本机可用 ``ws://127.0.0.1:7880``
 - ``LIVEKIT_API_KEY`` / ``LIVEKIT_API_SECRET`` — dev 常用 ``devkey`` / ``secret``
+- **局域网 WebRTC**：其它设备上的客户端需能连到本机 LiveKit；设置 ``VOICECODE_PUBLIC_HOST``（本机局域网 IP）或 ``VOICECODE_LIVEKIT_WS_URL=ws://<IP>:7880``，见 ``.env.example``。
 
 ## LLM（本机桥 + Cursor CLI）
 
-- ``OPENAI_BASE_URL`` — e.g. ``http://127.0.0.1:8090/v1``
+- ``OPENAI_BASE_URL`` — e.g. ``http://127.0.0.1:8099/v1``
 - ``OPENAI_API_KEY`` — e.g. ``sk-local``
 
 ## TTS
 
 - **Worker 进程内**合成：非 mlx 时默认 **Edge TTS**（``edge-tts``），见 ``VOICECODE_EDGE_VOICE``；不向 ``llm_server`` 发 HTTP 做播报。
-- ``VOICECODE_TTS_BACKEND=openai`` 且 ``OPENAI_BASE_URL`` 指向本机桥（8090）时，仍使用 **进程内 Edge**（与 ``/v1/audio/speech`` 同源逻辑）；仅当 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` 或 base 为 ``api.openai.com`` / Azure OpenAI 时，Worker 才用 **HTTP OpenAI TTS**。
+- ``VOICECODE_TTS_BACKEND=openai`` 且 ``OPENAI_BASE_URL`` 指向本机桥（8099）时，仍使用 **进程内 Edge**（与 ``/v1/audio/speech`` 同源逻辑）；仅当 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` 或 base 为 ``api.openai.com`` / Azure OpenAI 时，Worker 才用 **HTTP OpenAI TTS**。
 - **macOS 默认**整栈 ``mlx-audio`` STT+TTS（见 ``VOICECODE_MLX_*``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
 
 ## STT 识别
 
 - **Worker 进程内**识别：未设置时 **macOS 默认 ``mlx``**（需 ``uv sync --extra mlx``），其它系统默认 ``faster``（faster-whisper）。``llm_server`` 不提供 ASR。
 - MLX ASR 模型：``VOICECODE_MLX_ASR_MODEL``（默认 ``mlx-community/whisper-large-v3-turbo-asr-fp16``）。
+- 诊断日志（``INFO``）：``[voicecode][room]`` / ``[voicecode][media]``（进房、远端发轨、订阅用户音频进 STT）；``[voicecode][stt]``（送入 Whisper 前后）； finalized 句仍见 ``[voicecode][STT]``。
 
 ## STT 识别结果输出
 
@@ -33,7 +35,8 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 ```bash
 uv sync
 uv run python main.py dev
-uv run python llm_server.py   # 另开终端，若用 Cursor CLI 上游
+uv run python llm_server.py   # 另开终端：OpenAI 兼容 LLM/TTS 桥
+# 或一键：bash scripts/start_voicecode_stack.sh
 ```
 """
 
@@ -50,10 +53,12 @@ from dotenv import load_dotenv
 # Load .env before faster_whisper / huggingface_hub (HF_ENDPOINT mirror for China).
 load_dotenv()
 
+from livekit import rtc
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt
 from livekit.agents.job import AutoSubscribe
 from livekit.agents.voice.events import UserInputTranscribedEvent
 from livekit.plugins import openai, silero
+from livekit.rtc import TrackKind, TrackSource
 
 from voice_agent.stt_factory import build_stt
 from voice_agent.tts_factory import build_tts
@@ -76,6 +81,78 @@ async def _post_stt_webhook(url: str, text: str, *, source: str = "stt") -> None
             )
     except Exception as e:
         logger.warning("VOICECODE_STT_WEBHOOK_URL post failed: %s", e)
+
+
+def _enum_name(enum_cls: type, value: int) -> str:
+    try:
+        return enum_cls.Name(value)
+    except (ValueError, AttributeError):
+        return str(value)
+
+
+def _track_source_name(value: int) -> str:
+    try:
+        return TrackSource.Name(value)
+    except ValueError:
+        return str(value)
+
+
+def _register_room_pipeline_logging(ctx: JobContext) -> None:
+    """Log room join, remote publish, and when the agent subscribes to user audio (STT input path)."""
+
+    room = ctx.room
+
+    @room.on("participant_connected")
+    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        logger.info(
+            "[voicecode][room] participant_connected identity=%s sid=%s",
+            participant.identity,
+            participant.sid,
+        )
+
+    @room.on("participant_disconnected")
+    def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        logger.info(
+            "[voicecode][room] participant_disconnected identity=%s reason=%s",
+            participant.identity,
+            getattr(participant, "disconnect_reason", None),
+        )
+
+    @room.on("track_published")
+    def _on_track_published(
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        logger.info(
+            "[voicecode][media] remote track_published identity=%s kind=%s source=%s pub_sid=%s",
+            participant.identity,
+            _enum_name(TrackKind, publication.kind),
+            _track_source_name(publication.source),
+            publication.sid,
+        )
+
+    @room.on("track_subscribed")
+    def _on_track_subscribed(
+        track: rtc.Track,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        if track.kind == TrackKind.KIND_AUDIO:
+            logger.info(
+                "[voicecode][media] remote audio subscribed → STT pipeline "
+                "identity=%s track_sid=%s pub_sid=%s muted=%s",
+                participant.identity,
+                track.sid,
+                publication.sid,
+                publication.muted,
+            )
+        else:
+            logger.info(
+                "[voicecode][media] remote track_subscribed identity=%s kind=%s pub_sid=%s",
+                participant.identity,
+                _enum_name(TrackKind, track.kind),
+                publication.sid,
+            )
 
 
 def _make_stt_handler() -> Callable[[UserInputTranscribedEvent], None]:
@@ -103,15 +180,40 @@ def _make_stt_handler() -> Callable[[UserInputTranscribedEvent], None]:
 
 
 async def entrypoint(ctx: JobContext) -> None:
+    logger.info(
+        "[voicecode][room] job starting job_id=%s room=%s room_sid=%s",
+        ctx.job.id,
+        ctx.job.room.name,
+        ctx.job.room.sid,
+    )
+    _register_room_pipeline_logging(ctx)
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    logger.info(
+        "[voicecode][room] ctx.connect done local_identity=%s remote_participants=%d",
+        ctx.room.local_participant.identity,
+        len(ctx.room.remote_participants),
+    )
+    # ``participant_connected`` only fires for joins *after* handlers are registered; if the user
+    # entered before the agent, enumerate existing remotes so logs still show who is in the room.
+    for _ident, rp in ctx.room.remote_participants.items():
+        logger.info(
+            "[voicecode][room] remote already in room identity=%s sid=%s",
+            rp.identity,
+            rp.sid,
+        )
 
     vad = silero.VAD.load()
     stt_engine = build_stt()
     stt_adapted = stt.StreamAdapter(stt=stt_engine, vad=vad)
 
-    llm_model = os.environ.get("VOICECODE_OPENAI_MODEL", "gpt-4o-mini")
+    llm_model = (
+        os.environ.get("VOICECODE_OPENAI_MODEL")
+        or os.environ.get("DOUBAO_TEXT_MODEL")
+        or os.environ.get("VOICECODE_DEFAULT_MODEL")
+        or "gpt-4o-mini"
+    )
     api_key = os.environ.get("OPENAI_API_KEY", "sk-local")
-    base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8090/v1")
+    base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8099/v1")
 
     llm = openai.LLM(
         model=llm_model,
@@ -136,6 +238,7 @@ async def entrypoint(ctx: JobContext) -> None:
         preemptive_generation=True,
     )
     session.on("user_input_transcribed", _make_stt_handler())
+    logger.info("[voicecode][room] starting AgentSession (VAD → STT → LLM → TTS)")
     await session.start(agent, room=ctx.room)
 
 

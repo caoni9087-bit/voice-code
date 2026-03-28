@@ -93,10 +93,19 @@ class MlxAudioSTT(stt.STT):
         lang = language if is_given(language) else self._language
         audio = frames_to_mono_float32(buffer, target_sr=16000)
         if audio.size == 0:
+            logger.info("[voicecode][stt] mlx-audio whisper skip empty buffer")
             return SpeechEvent(
                 type=SpeechEventType.FINAL_TRANSCRIPT,
                 alternatives=[SpeechData(language=LanguageCode(lang), text="")],
             )
+
+        dur_s = float(audio.size) / 16000.0
+        logger.info(
+            "[voicecode][stt] mlx-audio dispatch to whisper samples=%d duration_s=%.3f lang=%s",
+            int(audio.size),
+            dur_s,
+            lang,
+        )
 
         def _run() -> str:
             model = self._get_model()
@@ -120,6 +129,12 @@ class MlxAudioSTT(stt.STT):
                 wav_path.unlink(missing_ok=True)
 
         text = await asyncio.to_thread(_run)
+        preview = text[:120] + ("…" if len(text) > 120 else "")
+        logger.info(
+            "[voicecode][stt] mlx-audio whisper done chars=%d text=%r",
+            len(text),
+            preview,
+        )
         return SpeechEvent(
             type=SpeechEventType.FINAL_TRANSCRIPT,
             alternatives=[SpeechData(language=LanguageCode(lang), text=text)],

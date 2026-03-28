@@ -117,10 +117,19 @@ class FasterWhisperSTT(stt.STT):
         lang = language if is_given(language) else self._language
         audio = frames_to_mono_float32(buffer, target_sr=16000)
         if audio.size == 0:
+            logger.info("[voicecode][stt] faster-whisper skip empty buffer")
             return SpeechEvent(
                 type=SpeechEventType.FINAL_TRANSCRIPT,
                 alternatives=[SpeechData(language=LanguageCode(lang), text="")],
             )
+
+        dur_s = float(audio.size) / 16000.0
+        logger.info(
+            "[voicecode][stt] faster-whisper dispatch samples=%d duration_s=%.3f lang=%s",
+            int(audio.size),
+            dur_s,
+            lang,
+        )
 
         def _run() -> str:
             segments, _info = self._model.transcribe(
@@ -132,6 +141,12 @@ class FasterWhisperSTT(stt.STT):
             return "".join(s.text for s in segments).strip()
 
         text = await asyncio.to_thread(_run)
+        preview = text[:120] + ("…" if len(text) > 120 else "")
+        logger.info(
+            "[voicecode][stt] faster-whisper done chars=%d text=%r",
+            len(text),
+            preview,
+        )
         return SpeechEvent(
             type=SpeechEventType.FINAL_TRANSCRIPT,
             alternatives=[SpeechData(language=LanguageCode(lang), text=text)],

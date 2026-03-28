@@ -18,6 +18,7 @@ class StreamChatParams:
     resume: str | None = None
     working_directory: str | None = None
     stream: bool = True
+    temperature: float | None = None
     permission_mode: str | None = None
     abort_event: Any | None = None
 

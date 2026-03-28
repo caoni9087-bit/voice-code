@@ -12,6 +12,7 @@ dependencies = [
     "livekit-plugins-openai>=1.5.1",
     "livekit-plugins-silero>=1.5.1",
     "numpy>=1.26",
+    "openai>=1.40",
     "pydantic>=2",
     "pydantic-settings>=2",
     "pytest>=8",
@@ -22,7 +23,12 @@ dependencies = [
 
 [project.optional-dependencies]
 mlx = [
+    "espeakng-loader>=0.2",
     "mlx-audio>=0.4",
+    "misaki[zh]>=0.1",
+    "num2words>=0.5",
+    "phonemizer>=3.3",
+    "spacy>=3.7,<4",
 ]
 
 [tool.pytest.ini_options]

@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,11 +26,21 @@ from voice_agent.llm.speech_edge import (
     speed_to_edge_rate,
     synthesize_speech_mp3,
 )
-from voice_agent.mlx_audio_config import use_mlx_audio_stack
+from voice_agent.mlx_audio_config import use_mlx_for_http_tts_bridge
 
 logger = logging.getLogger("voice_agent.llm.service")
 
 app = FastAPI(title="Voicecode LLM bridge", version="0.1.0")
+# 允许局域网其它机器上的前端或脚本调用 OpenAI 兼容 API（逗号分隔源，或 *）
+_cors = (os.environ.get("VOICECODE_CORS_ALLOW_ORIGINS") or "*").strip()
+_cors_origins = [x.strip() for x in _cors.split(",") if x.strip()] if _cors != "*" else ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class ChatMessage(BaseModel):
@@ -126,7 +137,12 @@ async def chat_completions(request: Request, body: ChatCompletionRequest) -> Str
         return JSONResponse(content=r.json(), status_code=r.status_code)
 
     provider = get_llm_provider()
-    model = body.model or os.environ.get("VOICECODE_DEFAULT_MODEL") or "gpt-4o-mini"
+    model = (
+        body.model
+        or os.environ.get("VOICECODE_DEFAULT_MODEL")
+        or os.environ.get("DOUBAO_TEXT_MODEL")
+        or "gpt-4o-mini"
+    )
     abort = asyncio.Event()
     asyncio.create_task(_disconnect_watcher(request, abort))
 
@@ -137,6 +153,7 @@ async def chat_completions(request: Request, body: ChatCompletionRequest) -> Str
         resume=body.resume,
         working_directory=body.working_directory,
         stream=body.stream,
+        temperature=body.temperature,
         abort_event=abort,
     )
 
@@ -172,6 +189,7 @@ async def normalized_stream(request: Request, body: ChatCompletionRequest) -> St
         resume=body.resume,
         working_directory=body.working_directory,
         stream=True,
+        temperature=body.temperature,
         abort_event=abort,
     )
     accept = request.headers.get("accept", "")
@@ -205,9 +223,7 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
             },
         )
 
-    if use_mlx_audio_stack():
-        from voice_agent.tts_mlx_audio import synthesize_mlx_tts_to_wav_bytes
-
+    if use_mlx_for_http_tts_bridge():
         if body.response_format not in ("wav", "mp3"):
             raise HTTPException(
                 status_code=400,
@@ -222,6 +238,8 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
                 },
             )
         try:
+            from voice_agent.tts_mlx_audio import synthesize_mlx_tts_to_wav_bytes
+
             wav = await synthesize_mlx_tts_to_wav_bytes(text)
         except Exception as e:
             logger.exception("mlx-audio TTS failed")
@@ -242,7 +260,8 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
                 "error": {
                     "message": (
                         f"response_format {body.response_format!r} is not supported; "
-                        "this bridge returns MP3 from Edge TTS (use mp3)."
+                        "this bridge returns MP3 from Edge TTS (use mp3), "
+                        "or on macOS with mlx-audio use wav/mp3 (uv sync --extra mlx)."
                     ),
                     "type": "invalid_request_error",
                 }
@@ -260,6 +279,17 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
             status_code=502,
             detail={"error": {"message": str(e), "type": "tts_error"}},
         ) from e
+
+    if len(audio) < 64:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": {
+                    "message": "TTS produced empty or truncated audio",
+                    "type": "tts_error",
+                }
+            },
+        )
 
     return Response(
         content=audio,
