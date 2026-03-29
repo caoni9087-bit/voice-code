@@ -1,5 +1,10 @@
 """
-Cursor `agent` CLI — same flags as claude-to-im CursorProvider (documented there).
+Cursor ``agent`` CLI — flags aligned with claude-to-im ``cursor-provider.ts`` / ``CursorProvider``.
+
+Messages are supplied by callers (e.g. ``llm_server`` ``POST /v1/chat/completions``), not an IM bot.
+If ``CURSOR_API_KEY`` / ``CTI_CURSOR_API_KEY`` is unset, inherited ``CURSOR_API_KEY`` and ``OPENAI_API_KEY``
+are stripped from the subprocess env so local ``agent`` session auth applies (same as TypeScript
+``buildSubprocessEnv`` + optional key block).
 """
 
 from __future__ import annotations

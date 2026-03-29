@@ -2,7 +2,7 @@
 Integration tests for LLM providers using **real** configuration from ``.env`` (loaded in ``tests/conftest.py`` via ``dotenv``).
 
 - **OpenAI SDK** (``OpenAISdkProvider``): requires ``VOICECODE_UPSTREAM_BASE_URL`` and ``VOICECODE_UPSTREAM_API_KEY`` (or ``VOLCENGINE_API_KEY`` / ``ARK_API_KEY``), and **not** a localhost bridge URL.
-- **Cursor CLI** (``CliCursorProvider``): opt-in with ``VOICECODE_TEST_CURSOR=1``, a runnable ``agent`` binary, and ``CURSOR_API_KEY`` (or ``CTI_CURSOR_API_KEY``).
+- **Cursor CLI** (``CliCursorProvider``): opt-in with ``VOICECODE_TEST_CURSOR=1`` and a runnable ``agent`` binary (same as claude-to-im ``CursorProvider``). API keys are optional; if unset, the subprocess env clears ``CURSOR_API_KEY`` / ``OPENAI_API_KEY`` so local ``agent`` auth applies.
 
 Respect ``VOICECODE_TEST_NETWORK=0`` to skip (same convention as other integration tests).
 """
@@ -55,16 +55,12 @@ def _cursor_agent_executable() -> str | None:
 
 
 def _cursor_configured() -> bool:
+    """Match claude-to-im ``CursorProvider``: ``agent`` on PATH is enough; API key optional."""
     if os.environ.get("VOICECODE_TEST_CURSOR", "").strip().lower() not in ("1", "true", "yes"):
         return False
     if not _network_enabled():
         return False
-    if not _cursor_agent_executable():
-        return False
-    return bool(
-        (os.environ.get("CURSOR_API_KEY") or "").strip()
-        or (os.environ.get("CTI_CURSOR_API_KEY") or "").strip()
-    )
+    return bool(_cursor_agent_executable())
 
 
 def _sse_text_deltas(sse: str) -> str:
@@ -168,8 +164,8 @@ async def test_openai_sdk_non_stream_normalized_to_openai_json_shape() -> None:
 @pytest.mark.skipif(
     not _cursor_configured(),
     reason=(
-        "Set VOICECODE_TEST_CURSOR=1, install Cursor `agent` on PATH (or VOICECODE_CURSOR_EXECUTABLE), "
-        "and CURSOR_API_KEY. VOICECODE_TEST_NETWORK=1."
+        "Set VOICECODE_TEST_CURSOR=1 and Cursor `agent` on PATH (or VOICECODE_CURSOR_EXECUTABLE). "
+        "VOICECODE_TEST_NETWORK=1. API key optional (see claude-to-im CursorProvider)."
     ),
 )
 async def test_cli_cursor_provider_stream_real_agent() -> None:
@@ -213,3 +209,38 @@ async def test_cli_cursor_stream_matches_openai_sse_text_layer() -> None:
     assert "chat.completion.chunk" in sse
     assert sse.rstrip().endswith("data: [DONE]")
     assert len(_sse_text_deltas(sse)) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not _cursor_configured(),
+    reason="Same as test_cli_cursor_provider_stream_real_agent",
+)
+async def test_cli_cursor_user_request_create_desktop_txt() -> None:
+    """Real ``agent`` CLI; same final text shape as ``POST /v1/chat/completions`` with ``stream: false``.
+
+    User prompt: create a ``.txt`` on Desktop with fixed Chinese content. Prints the aggregated
+    assistant ``content`` (use ``pytest -s`` to see stdout).
+    """
+    exe = _cursor_agent_executable()
+    assert exe
+    provider = CliCursorProvider(agent_path=exe)
+    user_text = "去桌面新建一个txt文件，里面内容是笨蛋，睡觉了。"
+    model = _model_for_params()
+    params = StreamChatParams(
+        messages=[{"role": "user", "content": user_text}],
+        model=model,
+        stream=False,
+    )
+
+    async def gen() -> AsyncIterator[NormalizedEvent]:
+        async for ev in provider.stream_chat(params):
+            yield ev
+
+    out = await normalized_to_openai_json(gen(), model=model)
+    content = str(out["choices"][0]["message"].get("content") or "")
+    # Same field clients get from the HTTP bridge (non-streaming).
+    print("\n--- api final text (choices[0].message.content) ---\n", content, "\n--- end ---\n", flush=True)
+    assert out["object"] == "chat.completion"
+    assert out["choices"][0]["message"]["role"] == "assistant"
+    assert len(content.strip()) > 0

@@ -2,7 +2,8 @@
 Text-to-speech via ``mlx-audio`` (e.g. Kokoro on Apple Silicon).
 
 Env:
-  VOICECODE_MLX_TTS_MODEL: Hugging Face repo (default ``mlx-community/Kokoro-82M-bf16``)
+  VOICECODE_MLX_TTS_MODEL: Hugging Face repo (default ``mlx-community/Kokoro-82M-bf16``); overrides VOICECODE_TTS_MODEL
+  VOICECODE_TTS_MODEL: Hugging Face repo for mlx-audio when VOICECODE_MLX_TTS_MODEL is unset (same default as above)
   VOICECODE_MLX_TTS_VOICE: Kokoro voice id (default ``zf_xiaobei``)
   VOICECODE_MLX_TTS_LANG_CODE: Kokoro lang code (default ``z`` = Mandarin)
   VOICECODE_MLX_TTS_SPEED: float speed (default ``1.0``)
@@ -34,6 +35,16 @@ logger = logging.getLogger("voice_agent.tts.mlx_audio")
 DEFAULT_MLX_TTS_MODEL = "mlx-community/Kokoro-82M-bf16"
 DEFAULT_MLX_TTS_VOICE = "zf_xiaobei"
 DEFAULT_MLX_TTS_LANG_CODE = "z"
+
+
+def resolve_mlx_tts_model_id(explicit: str | None = None) -> str:
+    """HF repo id for Kokoro (or other mlx-audio TTS). MLX-specific env wins over generic."""
+    return (
+        explicit
+        or os.environ.get("VOICECODE_MLX_TTS_MODEL")
+        or os.environ.get("VOICECODE_TTS_MODEL")
+        or DEFAULT_MLX_TTS_MODEL
+    )
 
 
 def _patch_misaki_espeak_phonemizer_compat() -> None:
@@ -73,10 +84,7 @@ class MlxAudioTTS(tts.TTS):
         except ImportError as e:
             raise RuntimeError("mlx-audio is not installed. Run: uv sync --extra mlx") from e
 
-        self._model_id = model_id or os.environ.get(
-            "VOICECODE_MLX_TTS_MODEL",
-            DEFAULT_MLX_TTS_MODEL,
-        )
+        self._model_id = resolve_mlx_tts_model_id(model_id)
         self._voice = voice or os.environ.get("VOICECODE_MLX_TTS_VOICE", DEFAULT_MLX_TTS_VOICE)
         self._lang_code = lang_code or os.environ.get(
             "VOICECODE_MLX_TTS_LANG_CODE",

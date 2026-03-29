@@ -16,7 +16,7 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 
 - **Worker 进程内**合成：非 mlx 时默认 **Edge TTS**（``edge-tts``），见 ``VOICECODE_EDGE_VOICE``；不向 ``llm_server`` 发 HTTP 做播报。
 - ``VOICECODE_TTS_BACKEND=openai`` 且 ``OPENAI_BASE_URL`` 指向本机桥（8099）时，仍使用 **进程内 Edge**（与 ``/v1/audio/speech`` 同源逻辑）；仅当 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` 或 base 为 ``api.openai.com`` / Azure OpenAI 时，Worker 才用 **HTTP OpenAI TTS**。
-- **macOS 默认**整栈 ``mlx-audio`` STT+TTS（见 ``VOICECODE_MLX_*``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
+- **macOS 默认**整栈 ``mlx-audio`` STT+TTS：HF 模型用 ``VOICECODE_MLX_TTS_MODEL`` 或通用 ``VOICECODE_TTS_MODEL``（默认 ``mlx-community/Kokoro-82M-bf16``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
 
 ## STT 识别
 

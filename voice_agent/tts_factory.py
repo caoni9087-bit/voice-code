@@ -5,6 +5,10 @@ LiveKit worker uses **in-process** synthesis for the common case: ``edge`` (defa
 Edge TTS as ``POST /v1/audio/speech``, without an extra HTTP hop through ``llm_server``.
 Remote OpenAI (or Azure OpenAI) TTS uses ``livekit.plugins.openai.TTS`` when
 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` or the base URL host is OpenAI/Azure.
+
+MLX stack TTS model id: ``VOICECODE_MLX_TTS_MODEL`` or ``VOICECODE_TTS_MODEL`` (see
+``voice_agent.tts_mlx_audio.resolve_mlx_tts_model_id``). Remote OpenAI TTS model:
+``VOICECODE_OPENAI_TTS_MODEL`` or ``VOICECODE_TTS_MODEL``.
 """
 
 from __future__ import annotations
@@ -53,7 +57,11 @@ def build_tts() -> EdgeTTS | openai.TTS | MlxAudioTTS | FallbackAdapter:
 
     backend = (os.environ.get("VOICECODE_TTS_BACKEND") or "edge").lower().strip()
     if backend == "openai" and _should_use_remote_openai_tts():
-        tts_model = os.environ.get("VOICECODE_TTS_MODEL", "gpt-4o-mini-tts")
+        tts_model = (
+            os.environ.get("VOICECODE_OPENAI_TTS_MODEL")
+            or os.environ.get("VOICECODE_TTS_MODEL")
+            or "gpt-4o-mini-tts"
+        )
         tts_voice = os.environ.get("VOICECODE_TTS_VOICE", "ash")
         api_key = os.environ.get("OPENAI_API_KEY", "sk-local")
         base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8099/v1")
