@@ -17,6 +17,15 @@ wheels/
 # start_voicecode_stack.sh logs & pid files
 .logs/
 
+# Intermediate / exported audio (TTS/STT, captures); do not commit binaries
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.flac
+
 # Next.js dashboard (voicecode/dashboard)
 dashboard/node_modules/
 dashboard/.next/
