@@ -2,7 +2,7 @@
 Integration tests for LLM providers using **real** configuration from ``.env`` (loaded in ``tests/conftest.py`` via ``dotenv``).
 
 - **OpenAI SDK** (``OpenAISdkProvider``): requires ``VOICECODE_UPSTREAM_BASE_URL`` and ``VOICECODE_UPSTREAM_API_KEY`` (or ``VOLCENGINE_API_KEY`` / ``ARK_API_KEY``), and **not** a localhost bridge URL.
-- **Cursor CLI** (``CliCursorProvider``): opt-in with ``VOICECODE_TEST_CURSOR=1`` and a runnable ``agent`` binary (same as claude-to-im ``CursorProvider``). API keys are optional; if unset, the subprocess env clears ``CURSOR_API_KEY`` / ``OPENAI_API_KEY`` so local ``agent`` auth applies.
+- **Cursor CLI** (``CliCursorProvider``): enabled by default via ``tests/conftest.py`` (``VOICECODE_TEST_CURSOR=1``); set ``VOICECODE_TEST_CURSOR=0`` to skip. Requires a runnable ``agent`` binary (same as claude-to-im ``CursorProvider``). API keys are optional; if unset, the subprocess env clears ``CURSOR_API_KEY`` / ``OPENAI_API_KEY`` so local ``agent`` auth applies.
 
 Respect ``VOICECODE_TEST_NETWORK=0`` to skip (same convention as other integration tests).
 """

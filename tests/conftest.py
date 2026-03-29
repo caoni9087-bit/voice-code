@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 # Default: run full integration tests (Edge TTS, HF, etc.). Opt out: VOICECODE_TEST_NETWORK=0 in shell or .env
 os.environ.setdefault("VOICECODE_TEST_NETWORK", "1")
+# Default: run Cursor ``agent`` CLI integration tests when ``agent`` is on PATH. Opt out: VOICECODE_TEST_CURSOR=0
+os.environ.setdefault("VOICECODE_TEST_CURSOR", "1")
 
 import pytest
 from faster_whisper import WhisperModel

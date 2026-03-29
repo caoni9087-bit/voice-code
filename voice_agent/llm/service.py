@@ -27,6 +27,7 @@ from voice_agent.llm.speech_edge import (
     synthesize_speech_mp3,
 )
 from voice_agent.mlx_audio_config import use_mlx_for_http_tts_bridge
+from voice_agent.tts_text_normalize import sync_normalize_for_tts
 from voice_agent.voicecode_dashboard_events import append_event
 
 logger = logging.getLogger("voice_agent.llm.service")
@@ -232,6 +233,13 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
     _check_auth(request)
 
     text = body.input.strip()
+    if os.environ.get("VOICECODE_TTS_HTTP_NORMALIZE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        text = sync_normalize_for_tts(text)
     if not text:
         raise HTTPException(
             status_code=400,

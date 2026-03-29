@@ -17,6 +17,7 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 - **Worker 进程内**合成：非 mlx 时默认 **Edge TTS**（``edge-tts``），见 ``VOICECODE_EDGE_VOICE``；不向 ``llm_server`` 发 HTTP 做播报。
 - ``VOICECODE_TTS_BACKEND=openai`` 且 ``OPENAI_BASE_URL`` 指向本机桥（8099）时，仍使用 **进程内 Edge**（与 ``/v1/audio/speech`` 同源逻辑）；仅当 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` 或 base 为 ``api.openai.com`` / Azure OpenAI 时，Worker 才用 **HTTP OpenAI TTS**。
 - **macOS 默认**整栈 ``mlx-audio`` STT+TTS：HF 模型用 ``VOICECODE_MLX_TTS_MODEL`` 或通用 ``VOICECODE_TTS_MODEL``（默认 ``mlx-community/Kokoro-82M-bf16``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
+- **LLM→TTS 文本**：``AgentSession`` 使用 ``tts_text_transforms``：先替换 Markdown 代码块为占位口语，再 ``filter_markdown`` / ``filter_emoji``（见 ``voice_agent/tts_text_stream.py``）；HTTP ``/v1/audio/speech`` 用 ``sync_normalize_for_tts``（可关 ``VOICECODE_TTS_HTTP_NORMALIZE=0``）。
 
 ## STT 识别
 
@@ -70,6 +71,7 @@ from voice_agent.session_userdata import VoicecodeSessionUserdata
 from voice_agent.stt_factory import build_stt
 from voice_agent.tts_factory import build_tts
 from voice_agent.tts_language_routing import LanguageAwareTTS
+from voice_agent.tts_text_stream import build_agent_session_tts_text_transforms
 from voice_agent.voicecode_dashboard_events import append_event
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
@@ -308,6 +310,7 @@ async def entrypoint(ctx: JobContext) -> None:
     session = AgentSession(
         preemptive_generation=True,
         userdata=userdata,
+        tts_text_transforms=build_agent_session_tts_text_transforms(),
     )
     session.on("user_input_transcribed", _make_stt_handler(userdata))
     session.on("conversation_item_added", _on_conversation_item_dashboard)
