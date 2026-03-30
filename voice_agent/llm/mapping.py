@@ -171,6 +171,164 @@ def map_cursor_ndjson_line(
         return
 
 
+def map_codex_jsonl_line(
+    line: str,
+    *,
+    thread_state: dict[str, str],
+) -> Iterator[NormalizedEvent]:
+    """
+    Map one JSONL line from ``codex exec --json`` / ``codex exec resume --json``.
+
+    Shapes follow ``@openai/codex-sdk`` ``ThreadEvent`` (see claude-to-im ``codex-provider.ts``).
+    ``thread_state`` stores ``thread_id`` after ``thread.started`` for ``turn.completed`` / ``result``.
+    """
+    line = line.strip()
+    if not line:
+        return
+    try:
+        event: dict[str, Any] = json.loads(line)
+    except json.JSONDecodeError:
+        return
+
+    et = event.get("type")
+    if et == "thread.started":
+        tid = str(event.get("thread_id") or "")
+        if tid:
+            thread_state["thread_id"] = tid
+            yield NormalizedEvent(NormalizedEventType.status, {"session_id": tid})
+        return
+
+    if et == "turn.completed":
+        usage = event.get("usage")
+        u_out: dict[str, Any] | None = None
+        if isinstance(usage, dict):
+            u_out = {
+                "input_tokens": int(usage.get("input_tokens") or 0),
+                "output_tokens": int(usage.get("output_tokens") or 0),
+                "cache_read_input_tokens": int(usage.get("cached_input_tokens") or 0),
+            }
+        payload: dict[str, Any] = {"usage": u_out}
+        tid = thread_state.get("thread_id")
+        if tid:
+            payload["session_id"] = tid
+        yield NormalizedEvent(NormalizedEventType.result, payload)
+        return
+
+    if et == "turn.failed":
+        err = event.get("error")
+        msg = "Turn failed"
+        if isinstance(err, dict):
+            msg = str(err.get("message") or msg)
+        elif isinstance(err, str):
+            msg = err
+        else:
+            msg = str(event.get("message") or msg)
+        yield NormalizedEvent(NormalizedEventType.error, msg)
+        return
+
+    if et == "error":
+        msg = str(event.get("message") or "Thread error")
+        yield NormalizedEvent(NormalizedEventType.error, msg)
+        return
+
+    if et == "item.completed":
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return
+        yield from _map_codex_completed_item(item)
+        return
+
+
+def _map_codex_completed_item(item: dict[str, Any]) -> Iterator[NormalizedEvent]:
+    item_type = str(item.get("type") or "")
+
+    if item_type == "agent_message":
+        text = str(item.get("text") or "")
+        if text:
+            yield NormalizedEvent(NormalizedEventType.text, text)
+        return
+
+    if item_type == "command_execution":
+        tool_id = str(item.get("id") or f"tool-{id(item)}")
+        command = str(item.get("command") or "")
+        output = str(item.get("aggregated_output") or "")
+        exit_code = item.get("exit_code")
+        is_error = exit_code is not None and exit_code != 0
+        yield NormalizedEvent(
+            NormalizedEventType.tool_use,
+            {"id": tool_id, "name": "Bash", "input": {"command": command}},
+        )
+        result_content = output or (f"Exit code: {exit_code}" if is_error else "Done")
+        yield NormalizedEvent(
+            NormalizedEventType.tool_result,
+            {"tool_use_id": tool_id, "content": result_content, "is_error": is_error},
+        )
+        return
+
+    if item_type == "file_change":
+        tool_id = str(item.get("id") or f"tool-{id(item)}")
+        changes = item.get("changes")
+        rows: list[dict[str, Any]] = []
+        if isinstance(changes, list):
+            for c in changes:
+                if isinstance(c, dict):
+                    rows.append({"path": str(c.get("path") or ""), "kind": str(c.get("kind") or "")})
+        summary = "\n".join(f"{c.get('kind')}: {c.get('path')}" for c in rows) if rows else ""
+        yield NormalizedEvent(
+            NormalizedEventType.tool_use,
+            {"id": tool_id, "name": "Edit", "input": {"files": rows}},
+        )
+        yield NormalizedEvent(
+            NormalizedEventType.tool_result,
+            {"tool_use_id": tool_id, "content": summary or "File changes applied", "is_error": False},
+        )
+        return
+
+    if item_type == "mcp_tool_call":
+        tool_id = str(item.get("id") or f"tool-{id(item)}")
+        server = str(item.get("server") or "")
+        tool = str(item.get("tool") or "")
+        args = item.get("arguments")
+        err = item.get("error")
+        result = item.get("result")
+        result_text: str | None = None
+        if isinstance(result, dict):
+            rc = result.get("content")
+            if isinstance(rc, str):
+                result_text = rc
+            elif rc is not None:
+                result_text = json.dumps(rc, ensure_ascii=False)
+            if result_text is None and result.get("structured_content") is not None:
+                result_text = json.dumps(result["structured_content"], ensure_ascii=False)
+        name = f"mcp__{server}__{tool}"
+        tool_input: Any
+        if isinstance(args, dict):
+            tool_input = args
+        else:
+            tool_input = {"args": args}
+        yield NormalizedEvent(
+            NormalizedEventType.tool_use,
+            {"id": tool_id, "name": name, "input": tool_input},
+        )
+        if isinstance(err, dict) and err.get("message"):
+            yield NormalizedEvent(
+                NormalizedEventType.tool_result,
+                {"tool_use_id": tool_id, "content": str(err.get("message")), "is_error": True},
+            )
+        else:
+            yield NormalizedEvent(
+                NormalizedEventType.tool_result,
+                {"tool_use_id": tool_id, "content": result_text or "Done", "is_error": False},
+            )
+        return
+
+    if item_type == "reasoning":
+        text = str(item.get("text") or "")
+        if text:
+            yield NormalizedEvent(NormalizedEventType.status, {"reasoning": text})
+        return
+
+
 def map_openai_chat_chunk(obj: dict[str, Any]) -> Iterator[NormalizedEvent]:
     """Map one OpenAI-compatible streaming JSON object."""
     choices = obj.get("choices")

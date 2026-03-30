@@ -4,6 +4,7 @@ Text generation through llm_server (``voice_agent.llm.service``) for every ``VOI
 - **http**: local ``HTTPServer`` stub (no ``unittest.mock``), always runs in CI.
 - **openai**: real remote OpenAI-compatible API from ``.env`` (same rules as ``test_llm_providers.py``).
 - **cli**: covered in ``tests/test_llm_providers.py`` (``CliCursorProvider``); API key optional like claude-to-im ``CursorProvider``. ``TestClient`` ASGI + subprocess streaming is unreliable for CLI, so there is no duplicate HTTP test here.
+- **codex**: ``CodexCliProvider`` (``codex exec --json``); mapping covered in ``tests/test_codex_mapping.py``. No duplicate HTTP test here (subprocess + real ``codex`` binary), optional real run like CLI via env if added later.
 - **passthrough** (optional): ``VOICECODE_PASSTHROUGH=1`` bypasses providers; tests raw upstream proxy.
 
 Skip network-heavy modes with ``VOICECODE_TEST_NETWORK=0`` (see ``tests/conftest.py``).

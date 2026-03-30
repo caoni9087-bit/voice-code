@@ -1,4 +1,10 @@
-"""Route TTS voice / Kokoro lang_code by last user language (session userdata)."""
+"""Route TTS voice / Kokoro lang_code by session user language (``VoicecodeSessionUserdata``).
+
+By default ``main.py`` sets ``last_user_language`` from the **first** final STT that includes a
+language tag, then keeps it for the room session (sticky), so one language → one voice and
+Whisper per-turn language jitter does not swap voices. Set ``VOICECODE_TTS_DYNAMIC_USER_LANGUAGE=1``
+to update the tag on every final utterance (legacy behavior).
+"""
 
 from __future__ import annotations
 

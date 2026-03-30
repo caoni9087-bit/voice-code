@@ -82,6 +82,14 @@ _apply_hf_hub_use_auth_token_compat()
 _MIN_SAMPLES_16K = 6400  # 0.4s
 
 
+def _ensure_optional_custom_py_stub(savedir: Path) -> None:
+    """ECAPA Hub repo has no ``custom.py``; SpeechBrain still tries to fetch it.
+    If ``savedir/custom.py`` exists, that fetch is skipped (no 404 / no network)."""
+    stub = savedir / "custom.py"
+    if not stub.exists():
+        stub.touch()
+
+
 def resolve_speaker_torch_device() -> str:
     """Prefer ``VOICECODE_SPEAKER_DEVICE``; else MPS / CUDA / CPU."""
     raw = (os.environ.get("VOICECODE_SPEAKER_DEVICE") or "").strip().lower()
@@ -135,6 +143,7 @@ class SpeakerVerifier:
         from speechbrain.inference.speaker import SpeakerRecognition
 
         self._savedir.mkdir(parents=True, exist_ok=True)
+        _ensure_optional_custom_py_stub(self._savedir)
         logger.info(
             "loading SpeakerRecognition source=%s device=%s savedir=%s",
             self._model_source,
@@ -210,6 +219,7 @@ class SpeakerVerifier:
         )
         sd = Path(savedir) if savedir is not None else default_dir
         sd.mkdir(parents=True, exist_ok=True)
+        _ensure_optional_custom_py_stub(sd)
 
         from speechbrain.inference.speaker import SpeakerRecognition
 

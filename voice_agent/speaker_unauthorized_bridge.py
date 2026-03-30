@@ -36,7 +36,10 @@ class UnauthorizedBridge:
             add_to_chat_ctx=False,
         )
         if room is not None:
-            room.local_participant.publish_data(
-                json.dumps({"code": 403, "reason": "unauthorized_voice"}),
-                topic=self.topic,
-            )
+            try:
+                await room.local_participant.publish_data(
+                    json.dumps({"code": 403, "reason": "unauthorized_voice"}),
+                    topic=self.topic,
+                )
+            except Exception as e:
+                logger.warning("publish_data auth_status failed: %s", e)

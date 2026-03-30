@@ -10,6 +10,7 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -19,9 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from voice_agent.llm.events import NormalizedEvent
+from voice_agent.llm.events import NormalizedEvent, NormalizedEventType
 from voice_agent.llm.openai_bridge import normalized_to_openai_json, normalized_to_openai_sse
-from voice_agent.llm.providers.base import StreamChatParams
+from voice_agent.llm.providers.base import LLMProvider, StreamChatParams
 from voice_agent.llm.providers.factory import get_llm_provider
 from voice_agent.lan_config import livekit_ws_url_for_clients
 from voice_agent.llm.speech_edge import (
@@ -35,7 +36,25 @@ from voice_agent.voicecode_dashboard_events import append_event
 
 logger = logging.getLogger("voice_agent.llm.service")
 
-app = FastAPI(title="Voicecode LLM bridge", version="0.1.0")
+# One id per llm_server process unless VOICECODE_LLM_BRIDGE_SESSION_ID is set (restarts get a new id).
+_LLM_BRIDGE_INSTANCE_SESSION: str = (
+    os.environ.get("VOICECODE_LLM_BRIDGE_SESSION_ID") or f"bridge-{uuid.uuid4().hex[:16]}"
+)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    logger.info(
+        "llm bridge process start: instance_session_id=%s backend=%s pid=%s",
+        _LLM_BRIDGE_INSTANCE_SESSION,
+        (os.environ.get("VOICECODE_LLM_BACKEND") or "openai").strip(),
+        os.getpid(),
+    )
+    yield
+    logger.info("llm bridge process shutdown")
+
+
+app = FastAPI(title="Voicecode LLM bridge", version="0.1.0", lifespan=_lifespan)
 # 允许局域网其它机器上的前端或脚本调用 OpenAI 兼容 API（逗号分隔源，或 *）
 _cors = (os.environ.get("VOICECODE_CORS_ALLOW_ORIGINS") or "*").strip()
 _cors_origins = [x.strip() for x in _cors.split(",") if x.strip()] if _cors != "*" else ["*"]
@@ -158,6 +177,81 @@ async def _passthrough_stream(request: ChatCompletionRequest) -> AsyncIterator[b
                 yield chunk
 
 
+def _preview_for_log(data: Any, max_len: int = 320) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        s = data
+    else:
+        try:
+            s = json.dumps(data, ensure_ascii=False)
+        except Exception:
+            s = str(data)
+    return s if len(s) <= max_len else s[:max_len] + "…"
+
+
+def _messages_payload_preview(messages: list[dict[str, Any]], max_len: int = 600) -> str:
+    try:
+        s = json.dumps(messages, ensure_ascii=False)
+    except Exception:
+        s = str(messages)
+    return s if len(s) <= max_len else s[:max_len] + "…"
+
+
+async def _stream_with_llm_logs(
+    provider: LLMProvider,
+    params: StreamChatParams,
+    *,
+    bridge_session: str,
+    route: str,
+) -> AsyncIterator[NormalizedEvent]:
+    """INFO/DEBUG logs for each provider (Codex/OpenAI/CLI) — see ``voice_agent.llm.codex`` for subprocess detail."""
+    backend = (os.environ.get("VOICECODE_LLM_BACKEND") or "openai").lower().strip()
+    logger.info(
+        "%s: provider stream start backend=%s bridge_session=%s model=%s resume=%s cwd=%s "
+        "msg_count=%d stream_param=%s",
+        route,
+        backend,
+        bridge_session,
+        params.model,
+        params.resume,
+        params.working_directory,
+        len(params.messages),
+        params.stream,
+    )
+    logger.debug("%s: messages_json_preview=%s", route, _messages_payload_preview(params.messages))
+    n = 0
+    text_chars = 0
+    try:
+        async for ev in provider.stream_chat(params):
+            n += 1
+            if ev.type == NormalizedEventType.text and isinstance(ev.data, str):
+                text_chars += len(ev.data)
+                logger.debug("%s: event n=%d type=text chunk_len=%d preview=%r", route, n, len(ev.data), ev.data[:120])
+            elif ev.type == NormalizedEventType.error:
+                logger.warning("%s: event n=%d type=error data=%s", route, n, ev.data)
+            elif ev.type == NormalizedEventType.done:
+                logger.info(
+                    "%s: stream done backend=%s events=%d assistant_text_chars=%d",
+                    route,
+                    backend,
+                    n,
+                    text_chars,
+                )
+            else:
+                logger.info(
+                    "%s: event n=%d type=%s data=%s",
+                    route,
+                    n,
+                    ev.type.value,
+                    _preview_for_log(ev.data),
+                )
+            yield ev
+    except Exception:
+        logger.exception("%s: provider.stream_chat failed backend=%s bridge_session=%s", route, backend, bridge_session)
+        raise
+
+
 def _last_user_message_preview(messages: list[ChatMessage]) -> str:
     for m in reversed(messages):
         if m.role != "user":
@@ -179,11 +273,13 @@ async def chat_completions(request: Request, body: ChatCompletionRequest) -> Str
         or os.environ.get("DOUBAO_TEXT_MODEL")
         or "gpt-4o-mini"
     )
+    _sess = body.session_id or _LLM_BRIDGE_INSTANCE_SESSION
     append_event(
         "llm_bridge_request",
         model=str(bridge_model),
         stream=bool(body.stream),
         user_preview=_last_user_message_preview(body.messages),
+        session_id=_sess,
     )
 
     if os.environ.get("VOICECODE_PASSTHROUGH", "").lower() in ("1", "true", "yes"):
@@ -210,16 +306,28 @@ async def chat_completions(request: Request, body: ChatCompletionRequest) -> Str
     params = StreamChatParams(
         messages=_messages_to_payload(body.messages),
         model=body.model,
-        session_id=body.session_id or "default",
+        session_id=_sess,
         resume=body.resume,
         working_directory=body.working_directory,
         stream=body.stream,
         temperature=body.temperature,
         abort_event=abort,
     )
+    logger.info(
+        "POST /v1/chat/completions: client=%s backend=%s session_id=%s stream=%s model=%s resume=%s cwd=%s",
+        request.client.host if request.client else "?",
+        (os.environ.get("VOICECODE_LLM_BACKEND") or "openai").lower().strip(),
+        _sess,
+        body.stream,
+        bridge_model,
+        body.resume,
+        body.working_directory,
+    )
 
     async def gen_norm() -> AsyncIterator[NormalizedEvent]:
-        async for ev in provider.stream_chat(params):
+        async for ev in _stream_with_llm_logs(
+            provider, params, bridge_session=_sess, route="chat_completions"
+        ):
             yield ev
 
     if body.stream:
@@ -243,21 +351,33 @@ async def normalized_stream(request: Request, body: ChatCompletionRequest) -> St
     abort = asyncio.Event()
     asyncio.create_task(_disconnect_watcher(request, abort))
 
+    _vsess = body.session_id or _LLM_BRIDGE_INSTANCE_SESSION
     params = StreamChatParams(
         messages=_messages_to_payload(body.messages),
         model=body.model,
-        session_id=body.session_id or "default",
+        session_id=_vsess,
         resume=body.resume,
         working_directory=body.working_directory,
         stream=True,
         temperature=body.temperature,
         abort_event=abort,
     )
+    logger.info(
+        "POST /v1/voicecode/stream: client=%s backend=%s session_id=%s model=%s resume=%s cwd=%s",
+        request.client.host if request.client else "?",
+        (os.environ.get("VOICECODE_LLM_BACKEND") or "openai").lower().strip(),
+        _vsess,
+        body.model,
+        body.resume,
+        body.working_directory,
+    )
     accept = request.headers.get("accept", "")
     ndjson = "ndjson" in accept.lower()
 
     async def sse_body() -> AsyncIterator[bytes]:
-        async for ev in provider.stream_chat(params):
+        async for ev in _stream_with_llm_logs(
+            provider, params, bridge_session=_vsess, route="voicecode_stream"
+        ):
             if ndjson:
                 yield (ev.to_ndjson_line()).encode()
             else:

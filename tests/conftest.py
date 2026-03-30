@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -21,6 +22,18 @@ os.environ.setdefault("VOICECODE_TEST_CURSOR", "1")
 
 import pytest
 from faster_whisper import WhisperModel
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """
+    Align log levels with ``LOG_LEVEL`` so pytest ``log_cli`` (``pyproject.toml``) prints ``voice_agent.llm.*`` INFO
+    the same way as a running ``llm_server`` (line format is set by ``log_cli_format`` there).
+    """
+    level_name = (os.environ.get("LOG_LEVEL") or "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.getLogger().setLevel(level)
+    for name in ("voice_agent", "voice_agent.llm", "voice_agent.llm.service", "voice_agent.llm.codex"):
+        logging.getLogger(name).setLevel(level)
 
 from voice_agent.stt_faster_whisper import (
     DEFAULT_WHISPER_COMPUTE_TYPE,

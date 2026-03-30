@@ -52,6 +52,9 @@ fi
 if [[ -f .logs/agent.pid ]] && kill -0 "$(cat .logs/agent.pid)" 2>/dev/null; then
   echo "[3/3] agent worker: 已在运行 PID $(cat .logs/agent.pid)"
 else
+  # Shell 里若曾 export VOICECODE_SPEAKER_VERIFY=1，会压过 main.py 里 load_dotenv（override=False）。
+  # 先 unset，再由 Python 从 .env 加载，避免子进程声纹开关与文件不一致。
+  unset VOICECODE_SPEAKER_VERIFY || true
   nohup uv run python main.py dev >>.logs/agent.log 2>&1 &
   echo $! >.logs/agent.pid
   echo "[3/3] agent worker: PID $(cat .logs/agent.pid) (uv run python main.py dev)"

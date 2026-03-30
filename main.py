@@ -7,10 +7,12 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 - ``LIVEKIT_API_KEY`` / ``LIVEKIT_API_SECRET`` — dev 常用 ``devkey`` / ``secret``
 - **局域网 WebRTC**：其它设备上的客户端需能连到本机 LiveKit；设置 ``VOICECODE_PUBLIC_HOST``（本机局域网 IP）或 ``VOICECODE_LIVEKIT_WS_URL=ws://<IP>:7880``，见 ``.env.example``。
 
-## LLM（本机桥 + Cursor CLI）
+## LLM（本机桥 + Cursor CLI / Codex）
 
 - ``OPENAI_BASE_URL`` — e.g. ``http://127.0.0.1:8099/v1``
 - ``OPENAI_API_KEY`` — e.g. ``sk-local``
+- ``VOICECODE_LLM_HTTP_READ_TIMEOUT`` — optional seconds for **streaming read** to ``llm_server`` (default **600** when base URL is localhost, else **120**). LiveKit’s OpenAI plugin defaults to a **5s** read, which breaks **Codex** / long CLI turns.
+- ``VOICECODE_LLM_BRIDGE_SESSION_ID`` — optional；未设时 **每次启动 llm_server** 生成新的 ``bridge-<hex>``，作为默认 ``session_id``（写入 CLI 子进程环境 ``VOICECODE_LLM_BRIDGE_SESSION_ID``，便于日志对齐）；请求体仍可传 ``session_id`` 覆盖。
 
 ## TTS
 
@@ -59,20 +61,49 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
 
-# Load .env before faster_whisper / huggingface_hub (HF_ENDPOINT mirror for China).
-load_dotenv()
+# Load repo-root .env before faster_whisper / huggingface_hub (HF_ENDPOINT mirror for China).
+# Explicit path avoids silent miss when the worker's cwd is not the repo root.
+_ENV_FILE = Path(__file__).resolve().parent / ".env"
+# False = no variable loaded (missing file); True = at least one key applied. Does **not** override
+# existing process env vars unless you pass override=True — shell `export` wins over `.env`.
+_DOTENV_LOADED = load_dotenv(_ENV_FILE)
 
 from voice_agent.hf_env import apply_hf_download_env
 
 apply_hf_download_env()
 
+
+def _ensure_no_proxy_for_local_llm_bridge() -> None:
+    """
+    LiveKit's OpenAI plugin builds ``httpx.AsyncClient(trust_env=True)``. If the shell sets
+    ``HTTP_PROXY`` / ``HTTPS_PROXY`` (e.g. for HF or Clash), httpx may send **local** bridge
+    traffic to ``http://127.0.0.1:8099`` through the proxy → ``ConnectError`` (not an HTTP 4xx).
+    ``llm_server`` / Codex subprocess proxy vars are unrelated; they do not clear the worker's
+    process-level proxy. Bypass loopback for the worker's OpenAI client via ``NO_PROXY``.
+    """
+    base = (os.environ.get("OPENAI_BASE_URL") or "").strip().lower()
+    if not base.startswith(("http://127.0.0.1", "http://localhost")):
+        return
+    loopback = "127.0.0.1,localhost"
+    for key in ("NO_PROXY", "no_proxy"):
+        cur = (os.environ.get(key) or "").strip()
+        if not cur:
+            os.environ[key] = loopback
+        elif "127.0.0.1" not in cur:
+            os.environ[key] = f"{cur},{loopback}"
+
+
+_ensure_no_proxy_for_local_llm_bridge()
+
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt
+from livekit.agents import APIConnectOptions, Agent, AgentSession, JobContext, WorkerOptions, cli, stt
 from livekit.agents.job import AutoSubscribe
+from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.vad import VAD
 from livekit.agents.voice.events import UserInputTranscribedEvent
 from livekit.plugins import openai, silero
@@ -91,6 +122,30 @@ from voice_agent.voicecode_dashboard_events import append_event
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("voicecode.main")
+
+
+def _llm_read_timeout_seconds_for_bridge_url(base_url: str) -> float:
+    """
+    Stream read budget for ``llm_server`` (Codex / CLI gaps between SSE chunks).
+
+    LiveKit's ``AgentSession`` defaults ``llm_conn_options.timeout`` to **10s**; each
+    ``chat.completions.create`` call passes ``timeout=httpx.Timeout(that)``, which **overrides**
+    the httpx client's longer defaults — so this value must be passed via
+    :class:`SessionConnectOptions` as well as the OpenAI plugin client timeout.
+    """
+    raw = (os.environ.get("VOICECODE_LLM_HTTP_READ_TIMEOUT") or "").strip()
+    if raw:
+        return float(raw)
+    low = base_url.lower()
+    if "127.0.0.1" in low or "localhost" in low:
+        return 600.0
+    return 120.0
+
+
+def _llm_http_timeout_for_base_url(base_url: str) -> httpx.Timeout:
+    read_s = _llm_read_timeout_seconds_for_bridge_url(base_url)
+    return httpx.Timeout(connect=30.0, read=read_s, write=120.0, pool=60.0)
+
 
 SYSTEM_INSTRUCTIONS = (
     "你是一个居住在北京家里的智能助手，正在通过语音与远在上海的主人交谈。"
@@ -211,8 +266,23 @@ def _make_stt_handler(
         if not ev.is_final:
             return
         if ev.language is not None:
-            userdata.last_user_language = str(ev.language)
-            logger.info("[voicecode][lang] session user language=%s", userdata.last_user_language)
+            # Default: sticky session language so TTS voice does not jump when STT language jitters
+            # between turns. Set VOICECODE_TTS_DYNAMIC_USER_LANGUAGE=1 to update every final (old behavior).
+            dynamic_lang = os.environ.get("VOICECODE_TTS_DYNAMIC_USER_LANGUAGE", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            if dynamic_lang or userdata.last_user_language is None:
+                userdata.last_user_language = str(ev.language)
+                logger.info("[voicecode][lang] session user language=%s", userdata.last_user_language)
+            else:
+                logger.debug(
+                    "[voicecode][lang] sticky session language=%s (STT reported %s; ignored for TTS routing)",
+                    userdata.last_user_language,
+                    ev.language,
+                )
         text = ev.transcript
         logger.info("[voicecode][STT] %s", text)
         append_event(
@@ -250,10 +320,92 @@ def _on_agent_state_dashboard(ev: AgentStateChangedEvent) -> None:
     append_event("agent_state", old_state=ev.old_state, new_state=ev.new_state)
 
 
+def _parse_dotenv_value_for_key(env_path: Path, key: str) -> str | None:
+    """Read ``KEY=value`` from a dotenv file (no interpolation). Returns None if missing/unreadable."""
+    if not env_path.is_file():
+        return None
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    prefix = f"{key}="
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith(prefix):
+            val = s[len(prefix) :].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            return val
+    return None
+
+
 def _speaker_verify_enabled() -> bool:
     """True when env explicitly turns speaker gate on (``1`` / ``true`` / ``yes``)."""
     v = os.environ.get("VOICECODE_SPEAKER_VERIFY", "").strip().lower()
     return v in ("1", "true", "yes")
+
+
+def _log_speaker_verify_env_diagnostic() -> None:
+    """
+    Log why speaker gate is on/off: compare ``.env`` file text vs process ``os.environ``.
+
+    ``load_dotenv`` defaults to **not** overriding variables already set in the environment
+    (e.g. ``export VOICECODE_SPEAKER_VERIFY=1`` in the shell), which often explains
+    "``.env`` says 0 but gate still enabled".
+    """
+    key = "VOICECODE_SPEAKER_VERIFY"
+    proc_raw = os.environ.get(key)
+    proc_repr = repr(proc_raw) if proc_raw is not None else "(unset in process)"
+    file_raw = _parse_dotenv_value_for_key(_ENV_FILE, key)
+    file_repr = repr(file_raw) if file_raw is not None else f"(no {key}= line or file missing)"
+    enabled = _speaker_verify_enabled()
+    logger.info(
+        "[voicecode][speaker] env diagnostic: %s=%s | from_dotenv_file %s=%s | "
+        "load_dotenv(%s)=%s | effective_speaker_gate=%s",
+        key,
+        proc_repr,
+        _ENV_FILE,
+        file_repr,
+        _ENV_FILE,
+        _DOTENV_LOADED,
+        enabled,
+    )
+    if file_raw is not None and proc_raw is not None:
+        if file_raw.strip() != proc_raw.strip():
+            logger.warning(
+                "[voicecode][speaker] env diagnostic: process %s differs from value in %s — "
+                "if you expected the file to win, unset the variable in the shell or pass "
+                "load_dotenv(..., override=True). Current process value controls the gate.",
+                key,
+                _ENV_FILE,
+            )
+
+
+def _log_speaker_verify_gate_path(*, using_gate: bool, note: str | None = None) -> None:
+    """Per-room STT build: confirm which path is taken and raw env."""
+    raw = os.environ.get("VOICECODE_SPEAKER_VERIFY")
+    if using_gate:
+        logger.info(
+            "[voicecode][speaker] STT path: SpeakerGatedStreamAdapter (gate ON; %s=%r)",
+            "VOICECODE_SPEAKER_VERIFY",
+            raw,
+        )
+        return
+    if note:
+        logger.info(
+            "[voicecode][speaker] STT path: StreamAdapter (gate not active; %s=%r; %s)",
+            "VOICECODE_SPEAKER_VERIFY",
+            raw,
+            note,
+        )
+    else:
+        logger.info(
+            "[voicecode][speaker] STT path: StreamAdapter (gate OFF; %s=%r)",
+            "VOICECODE_SPEAKER_VERIFY",
+            raw,
+        )
 
 
 def _build_stt_adapted(
@@ -263,6 +415,7 @@ def _build_stt_adapted(
     """Silero VAD + inner STT; optional ECAPA speaker gate before ``recognize``."""
     stt_engine = build_stt()
     if not _speaker_verify_enabled():
+        _log_speaker_verify_gate_path(using_gate=False)
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
 
     raw_path = os.environ.get("VOICECODE_OWNER_EMBEDDING_PATH")
@@ -274,6 +427,7 @@ def _build_stt_adapted(
             "Set VOICECODE_OWNER_EMBEDDING_PATH to the enrolled owner embedding (.npy). "
             "See scripts/enroll_owner_embedding.py",
         )
+        _log_speaker_verify_gate_path(using_gate=False, note="gate requested but no embedding path")
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
     if not os.path.isfile(path):
         logger.warning(
@@ -281,6 +435,7 @@ def _build_stt_adapted(
             "is not an existing regular file; falling back to STT without speaker verification.",
             path,
         )
+        _log_speaker_verify_gate_path(using_gate=False, note="gate requested but embedding path not a file")
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
 
     try:
@@ -291,6 +446,7 @@ def _build_stt_adapted(
             "are not available (uv sync --extra speaker); "
             "falling back to STT without speaker verification.",
         )
+        _log_speaker_verify_gate_path(using_gate=False, note="gate requested but torch/speaker extra missing")
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
 
     logger.info(
@@ -322,6 +478,7 @@ def _build_stt_adapted(
         trust_lock_seconds=lock_s,
         trust_seconds=trust_s,
     )
+    _log_speaker_verify_gate_path(using_gate=True)
     return adapted, bridge
 
 
@@ -375,11 +532,22 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     api_key = os.environ.get("OPENAI_API_KEY", "sk-local")
     base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8099/v1")
+    _read_s = _llm_read_timeout_seconds_for_bridge_url(base_url)
+    logger.info(
+        "[voicecode][llm] bridge OPENAI_BASE_URL=%s HTTP_PROXY=%s HTTPS_PROXY=%s NO_PROXY=%s "
+        "livekit_llm_stream_timeout_s=%s (VOICECODE_LLM_HTTP_READ_TIMEOUT / local bridge default)",
+        base_url,
+        (os.environ.get("HTTP_PROXY") or "-").strip() or "-",
+        (os.environ.get("HTTPS_PROXY") or "-").strip() or "-",
+        (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "-").strip() or "-",
+        _read_s,
+    )
 
     llm = openai.LLM(
         model=llm_model,
         api_key=api_key,
         base_url=base_url,
+        timeout=_llm_http_timeout_for_base_url(base_url),
     )
     userdata = VoicecodeSessionUserdata()
     tts = LanguageAwareTTS(build_tts(), userdata)
@@ -400,6 +568,9 @@ async def entrypoint(ctx: JobContext) -> None:
         preemptive_generation=True,
         userdata=userdata,
         tts_text_transforms=build_agent_session_tts_text_transforms(),
+        conn_options=SessionConnectOptions(
+            llm_conn_options=APIConnectOptions(timeout=_read_s),
+        ),
     )
     if unauthorized_bridge is not None:
         unauthorized_bridge.session = session
@@ -414,6 +585,9 @@ async def entrypoint(ctx: JobContext) -> None:
     append_event("pipeline_start", message=pipe)
     logger.info("[voicecode][room] starting AgentSession (%s)", pipe)
     await session.start(agent, room=ctx.room)
+
+
+_log_speaker_verify_env_diagnostic()
 
 
 if __name__ == "__main__":
