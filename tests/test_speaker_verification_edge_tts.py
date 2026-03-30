@@ -7,8 +7,8 @@ Needs: outbound network (Edge TTS + one-time HF snapshot), ``ffmpeg``, ``uv sync
 
     HF_ENDPOINT=https://huggingface.co uv run pytest tests/test_speaker_verification_edge_tts.py -v
 
-The test uses ``huggingface_hub.snapshot_download`` into a temp dir, then loads SpeechBrain from
-that local path (avoids fragile per-file fetch + httpx retry issues).
+The test uses ``huggingface_hub.snapshot_download`` (default HF cache dir, not a fresh temp copy)
+so repeat runs reuse blobs; first run still needs a full download via ``VOICECODE_HF_PROXY`` if required.
 
 Opt out: ``VOICECODE_TEST_NETWORK=0`` (see ``tests/conftest.py``).
 """
@@ -134,18 +134,15 @@ async def test_edge_tts_two_voices_speaker_verifier_accepts_owner_rejects_other(
         owner_wav = tdir / "owner.wav"
         other_wav = tdir / "other.wav"
         owner_npy = tdir / "owner.npy"
-        snap_root = tdir / "ecapa_snapshot"
 
         owner_mp3.write_bytes(mp3_owner)
         other_mp3.write_bytes(mp3_other)
         _mp3_to_wav_16k_mono(owner_mp3, owner_wav)
         _mp3_to_wav_16k_mono(other_mp3, other_wav)
 
+        # Use hub default cache (no ``local_dir`` under tmp) so repeat runs are fast.
         try:
-            local_model = snapshot_download(
-                "speechbrain/spkrec-ecapa-voxceleb",
-                local_dir=str(snap_root),
-            )
+            local_model = snapshot_download("speechbrain/spkrec-ecapa-voxceleb")
         except Exception as e:
             pytest.skip(f"ECAPA snapshot download failed (network/HF): {e}")
 
