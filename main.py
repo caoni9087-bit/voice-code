@@ -22,8 +22,9 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 ## 声纹门禁（可选）
 
 - **开关**：``VOICECODE_SPEAKER_VERIFY=1`` / ``true`` / ``yes`` 开启；未设置、``0``、``false``、``no`` 关闭。
-- **依赖**：``uv sync --extra speaker``；``VOICECODE_OWNER_EMBEDDING_PATH`` 指向登记向量（``scripts/enroll_owner_embedding.py``）。
-- **回退**：开启但 **文件不存在或路径无效**，或 **未安装 speaker 依赖** 时打 **WARNING** 日志，并 **不启用声纹**（与关闭开关时相同：普通 VAD→STT）。
+- **登记文件**：开启时必须设置 ``VOICECODE_OWNER_EMBEDDING_PATH``（登记向量 ``.npy``，见 ``scripts/enroll_owner_embedding.py``）；启动时会 **INFO** 打印该路径。
+- **依赖**：``uv sync --extra speaker``。
+- **回退**：开启但 **未设置** ``VOICECODE_OWNER_EMBEDDING_PATH``、**路径不是已存在文件**，或 **未安装 speaker 依赖** 时打 **WARNING**，并 **不启用声纹**（普通 VAD→STT）。
 - 从官方 Hub 拉 ECAPA 等模型时可设 ``VOICECODE_HF_PROXY``（见 ``.env.example``）。
 - 流程：VAD 切段 → ECAPA 与主人向量比对 → 失败则跳过 STT/LLM，仅播报 ``VOICECODE_SPEAKER_UNAUTHORIZED_TEXT`` 并经 DataChannel ``topic=auth_status`` 推送 ``{"code":403,...}``；成功且在会话头 ``VOICECODE_SPEAKER_TRUST_LOCK_SECONDS`` 秒内则进入 ``VOICECODE_SPEAKER_TRUST_SECONDS`` 秒免比对。
 
@@ -264,14 +265,21 @@ def _build_stt_adapted(
     if not _speaker_verify_enabled():
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
 
-    path = os.environ.get("VOICECODE_OWNER_EMBEDDING_PATH", "").strip()
-    if not path or not os.path.isfile(path):
+    raw_path = os.environ.get("VOICECODE_OWNER_EMBEDDING_PATH")
+    path = (raw_path or "").strip()
+    if not path:
         logger.warning(
-            "[voicecode][speaker] VOICECODE_SPEAKER_VERIFY is enabled but "
-            "VOICECODE_OWNER_EMBEDDING_PATH is missing or not a regular file (%r); "
-            "falling back to STT without speaker verification. "
+            "[voicecode][speaker] VOICECODE_SPEAKER_VERIFY=1 but VOICECODE_OWNER_EMBEDDING_PATH "
+            "is not set (empty or unset); falling back to STT without speaker verification. "
+            "Set VOICECODE_OWNER_EMBEDDING_PATH to the enrolled owner embedding (.npy). "
             "See scripts/enroll_owner_embedding.py",
-            path if path else "",
+        )
+        return stt.StreamAdapter(stt=stt_engine, vad=vad), None
+    if not os.path.isfile(path):
+        logger.warning(
+            "[voicecode][speaker] VOICECODE_SPEAKER_VERIFY=1 but VOICECODE_OWNER_EMBEDDING_PATH=%r "
+            "is not an existing regular file; falling back to STT without speaker verification.",
+            path,
         )
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
 
@@ -284,6 +292,11 @@ def _build_stt_adapted(
             "falling back to STT without speaker verification.",
         )
         return stt.StreamAdapter(stt=stt_engine, vad=vad), None
+
+    logger.info(
+        "[voicecode][speaker] verification enabled: VOICECODE_OWNER_EMBEDDING_PATH=%s",
+        path,
+    )
 
     from voice_agent.speaker_trust import SpeakerTrustState
     from voice_agent.speaker_verifier import SpeakerVerifier
