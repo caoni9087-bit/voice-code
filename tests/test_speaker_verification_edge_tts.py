@@ -3,12 +3,10 @@ Integration: Edge TTS (two different neural voices) → WAV 16 kHz → ECAPA enr
 
 Needs: outbound network (Edge TTS + one-time HF snapshot), ``ffmpeg``, ``uv sync --extra speaker``.
 
-**Hugging Face:** use official Hub for ``snapshot_download`` (mirrors often miss files)::
+**Hugging Face:** set ``HF_ENDPOINT`` (e.g. ``https://hf-mirror.com`` or official ``https://huggingface.co``).
+If ``snapshot_download`` fails (some mirrors omit files), the ECAPA test skips with the error.
 
-    HF_ENDPOINT=https://huggingface.co uv run pytest tests/test_speaker_verification_edge_tts.py -v
-
-The test uses ``huggingface_hub.snapshot_download`` (default HF cache dir, not a fresh temp copy)
-so repeat runs reuse blobs; first run still needs a full download via ``VOICECODE_HF_PROXY`` if required.
+The test uses ``huggingface_hub.snapshot_download`` into the default HF cache dir so repeat runs reuse blobs.
 
 Opt out: ``VOICECODE_TEST_NETWORK=0`` (see ``tests/conftest.py``).
 """
@@ -38,11 +36,6 @@ requires_network = pytest.mark.skipif(
 requires_ffmpeg = pytest.mark.skipif(
     shutil.which("ffmpeg") is None,
     reason="ffmpeg not in PATH",
-)
-
-requires_official_hf_endpoint = pytest.mark.skipif(
-    "mirror" in os.environ.get("HF_ENDPOINT", "").lower(),
-    reason="HF_ENDPOINT is a mirror; use HF_ENDPOINT=https://huggingface.co for full ECAPA snapshot",
 )
 
 
@@ -105,7 +98,6 @@ async def test_edge_tts_two_voices_produce_wav_files_for_speaker_pipeline() -> N
 
 @requires_network
 @requires_ffmpeg
-@requires_official_hf_endpoint
 @pytest.mark.asyncio
 async def test_edge_tts_two_voices_speaker_verifier_accepts_owner_rejects_other() -> None:
     pytest.importorskip("torch")
