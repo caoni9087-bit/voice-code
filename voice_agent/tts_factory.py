@@ -7,7 +7,8 @@ Remote OpenAI (or Azure OpenAI) TTS uses ``livekit.plugins.openai.TTS`` when
 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` or the base URL host is OpenAI/Azure.
 
 MLX stack TTS model id: ``VOICECODE_MLX_TTS_MODEL`` or ``VOICECODE_TTS_MODEL`` (see
-``voice_agent.tts_mlx_audio.resolve_mlx_tts_model_id``). Remote OpenAI TTS model:
+``voice_agent.tts_mlx_audio.resolve_mlx_tts_model_id``); kind (Kokoro vs Qwen3-TTS) from
+``voice_agent.tts_mlx_kind.resolve_mlx_tts_kind``. Remote OpenAI TTS model:
 ``VOICECODE_OPENAI_TTS_MODEL`` or ``VOICECODE_TTS_MODEL``.
 """
 
@@ -48,7 +49,8 @@ def build_tts() -> EdgeTTS | openai.TTS | MlxAudioTTS | FallbackAdapter:
         mlx = MlxAudioTTS()
         edge = EdgeTTS()
         logger.info(
-            "TTS: mlx-audio (Kokoro) primary, Edge TTS fallback on error (livekit.agents.tts.FallbackAdapter)"
+            "TTS: mlx-audio (%s) primary, Edge TTS fallback on error (livekit.agents.tts.FallbackAdapter)",
+            mlx.mlx_tts_kind,
         )
         return FallbackAdapter(
             [mlx, edge],

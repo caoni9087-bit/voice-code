@@ -13,6 +13,7 @@ from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
 from voice_agent.session_userdata import VoicecodeSessionUserdata
 from voice_agent.tts_edge import EdgeTTS
 from voice_agent.tts_mlx_audio import MlxAudioTTS
+from voice_agent.tts_mlx_kind import MLX_TTS_KIND_QWEN3
 
 logger = logging.getLogger("voice_agent.tts.language_routing")
 
@@ -36,6 +37,33 @@ def _base_lang(code: str | None) -> str | None:
     if s.startswith("cmn"):
         return "zh"
     return s.split("-", 1)[0]
+
+
+def _qwen3_voice_lang(iso_base: str | None) -> tuple[str, str]:
+    """Qwen3-TTS speaker + Kokoro-style stored lang (mapped at ``generate``)."""
+    if not iso_base or iso_base in ("zh", "cmn", "yue"):
+        z = (
+            os.environ.get("VOICECODE_QWEN3_VOICE_ZH")
+            or os.environ.get("VOICECODE_QWEN3_TTS_VOICE", "Chelsie")
+        )
+        return z, os.environ.get("VOICECODE_QWEN3_LANG_ZH", "z")
+    if iso_base == "en":
+        e = (
+            os.environ.get("VOICECODE_QWEN3_VOICE_EN")
+            or os.environ.get("VOICECODE_QWEN3_TTS_VOICE", "Ethan")
+        )
+        return e, os.environ.get("VOICECODE_QWEN3_LANG_EN", "a")
+    if iso_base == "ja":
+        j = (
+            os.environ.get("VOICECODE_QWEN3_VOICE_JA")
+            or os.environ.get("VOICECODE_QWEN3_TTS_VOICE", "Chelsie")
+        )
+        return j, os.environ.get("VOICECODE_QWEN3_LANG_JA", "j")
+    z = (
+        os.environ.get("VOICECODE_QWEN3_VOICE_ZH")
+        or os.environ.get("VOICECODE_QWEN3_TTS_VOICE", "Chelsie")
+    )
+    return z, os.environ.get("VOICECODE_QWEN3_LANG_ZH", "z")
 
 
 def _kokoro_voice_lang(iso_base: str | None) -> tuple[str, str]:
@@ -82,21 +110,33 @@ def _edge_voice_for_iso(iso_base: str | None) -> str:
     return os.environ.get("VOICECODE_EDGE_VOICE", "zh-CN-XiaoxiaoNeural")
 
 
+def _mlx_voice_and_lang(tts_inst: MlxAudioTTS, iso_base: str | None) -> tuple[str, str]:
+    if tts_inst.mlx_tts_kind == MLX_TTS_KIND_QWEN3:
+        return _qwen3_voice_lang(iso_base)
+    return _kokoro_voice_lang(iso_base)
+
+
 def _apply_voices(inner: tts.TTS, userdata: VoicecodeSessionUserdata) -> None:
     base = _base_lang(userdata.last_user_language)
     if isinstance(inner, FallbackAdapter):
         for t in inner._tts_instances:
             if isinstance(t, MlxAudioTTS):
-                v, lc = _kokoro_voice_lang(base)
+                v, lc = _mlx_voice_and_lang(t, base)
                 t._voice = v
                 t._lang_code = lc
-                logger.debug("Kokoro TTS voice=%s lang_code=%s (user_lang=%s)", v, lc, userdata.last_user_language)
+                logger.debug(
+                    "MLX TTS (%s) voice=%s lang_code=%s (user_lang=%s)",
+                    t.mlx_tts_kind,
+                    v,
+                    lc,
+                    userdata.last_user_language,
+                )
             elif isinstance(t, EdgeTTS):
                 ev = _edge_voice_for_iso(base)
                 t._voice = ev
                 logger.debug("Edge TTS voice=%s (user_lang=%s)", ev, userdata.last_user_language)
     elif isinstance(inner, MlxAudioTTS):
-        v, lc = _kokoro_voice_lang(base)
+        v, lc = _mlx_voice_and_lang(inner, base)
         inner._voice = v
         inner._lang_code = lc
     elif isinstance(inner, EdgeTTS):
