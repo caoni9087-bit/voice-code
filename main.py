@@ -19,6 +19,11 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 - **macOS 默认**整栈 ``mlx-audio`` STT+TTS：HF 模型用 ``VOICECODE_MLX_TTS_MODEL`` 或通用 ``VOICECODE_TTS_MODEL``（默认 ``mlx-community/Kokoro-82M-bf16``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
 - **LLM→TTS 文本**：``AgentSession`` 使用 ``tts_text_transforms``：先替换 Markdown 代码块为占位口语，再 ``filter_markdown`` / ``filter_emoji``（见 ``voice_agent/tts_text_stream.py``）；HTTP ``/v1/audio/speech`` 用 ``sync_normalize_for_tts``（可关 ``VOICECODE_TTS_HTTP_NORMALIZE=0``）。
 
+## 声纹门禁（可选）
+
+- ``uv sync --extra speaker`` 安装 SpeechBrain + PyTorch；``VOICECODE_SPEAKER_VERIFY=1`` 且 ``VOICECODE_OWNER_EMBEDDING_PATH`` 指向登记向量（见 ``scripts/enroll_owner_embedding.py``）。
+- 流程：VAD 切段 → ECAPA 与主人向量比对 → 失败则跳过 STT/LLM，仅播报 ``VOICECODE_SPEAKER_UNAUTHORIZED_TEXT`` 并经 DataChannel ``topic=auth_status`` 推送 ``{"code":403,...}``；成功且在会话头 ``VOICECODE_SPEAKER_TRUST_LOCK_SECONDS`` 秒内则进入 ``VOICECODE_SPEAKER_TRUST_SECONDS`` 秒免比对。
+
 ## STT 识别
 
 - **Worker 进程内**识别：未设置时 **macOS 默认 ``mlx``**（需 ``uv sync --extra mlx``），其它系统默认 ``faster``（faster-whisper）。``llm_server`` 不提供 ASR。
@@ -60,6 +65,7 @@ load_dotenv()
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt
 from livekit.agents.job import AutoSubscribe
+from livekit.agents.vad import VAD
 from livekit.agents.voice.events import UserInputTranscribedEvent
 from livekit.plugins import openai, silero
 from livekit.rtc import TrackKind, TrackSource
@@ -68,6 +74,7 @@ from livekit.agents.llm import ChatMessage
 from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItemAddedEvent
 
 from voice_agent.session_userdata import VoicecodeSessionUserdata
+from voice_agent.speaker_unauthorized_bridge import UnauthorizedBridge
 from voice_agent.stt_factory import build_stt
 from voice_agent.tts_factory import build_tts
 from voice_agent.tts_language_routing import LanguageAwareTTS
@@ -235,6 +242,60 @@ def _on_agent_state_dashboard(ev: AgentStateChangedEvent) -> None:
     append_event("agent_state", old_state=ev.old_state, new_state=ev.new_state)
 
 
+def _speaker_verify_enabled() -> bool:
+    v = os.environ.get("VOICECODE_SPEAKER_VERIFY", "").strip().lower()
+    return v in ("1", "true", "yes")
+
+
+def _build_stt_adapted(
+    vad: VAD,
+    ctx: JobContext,
+) -> tuple[stt.STT, UnauthorizedBridge | None]:
+    """Silero VAD + inner STT; optional ECAPA speaker gate before ``recognize``."""
+    stt_engine = build_stt()
+    if not _speaker_verify_enabled():
+        return stt.StreamAdapter(stt=stt_engine, vad=vad), None
+
+    path = os.environ.get("VOICECODE_OWNER_EMBEDDING_PATH", "").strip()
+    if not path or not os.path.isfile(path):
+        raise RuntimeError(
+            "VOICECODE_SPEAKER_VERIFY=1 requires an existing VOICECODE_OWNER_EMBEDDING_PATH "
+            "(see scripts/enroll_owner_embedding.py)"
+        )
+    try:
+        import torch  # noqa: F401
+    except ImportError as e:
+        raise RuntimeError(
+            "VOICECODE_SPEAKER_VERIFY=1 requires PyTorch/SpeechBrain: uv sync --extra speaker"
+        ) from e
+
+    from voice_agent.speaker_trust import SpeakerTrustState
+    from voice_agent.speaker_verifier import SpeakerVerifier
+    from voice_agent.stt_speaker_gate import SpeakerGatedStreamAdapter
+
+    threshold = float(os.environ.get("VOICECODE_SPEAKER_VERIFY_THRESHOLD", "0.75"))
+    lock_s = float(os.environ.get("VOICECODE_SPEAKER_TRUST_LOCK_SECONDS", "2"))
+    trust_s = float(os.environ.get("VOICECODE_SPEAKER_TRUST_SECONDS", "300"))
+    msg = os.environ.get("VOICECODE_SPEAKER_UNAUTHORIZED_TEXT", "您无权使用本应用")
+
+    verifier = SpeakerVerifier(owner_embedding_path=path)
+    trust = SpeakerTrustState()
+    bridge = UnauthorizedBridge(message=msg)
+    bridge.room = ctx.room
+
+    adapted = SpeakerGatedStreamAdapter(
+        stt=stt_engine,
+        vad=vad,
+        verifier=verifier,
+        trust_state=trust,
+        on_unauthorized=bridge,
+        threshold=threshold,
+        trust_lock_seconds=lock_s,
+        trust_seconds=trust_s,
+    )
+    return adapted, bridge
+
+
 async def entrypoint(ctx: JobContext) -> None:
     logger.info(
         "[voicecode][room] job starting job_id=%s room=%s room_sid=%s",
@@ -275,8 +336,7 @@ async def entrypoint(ctx: JobContext) -> None:
         )
 
     vad = silero.VAD.load()
-    stt_engine = build_stt()
-    stt_adapted = stt.StreamAdapter(stt=stt_engine, vad=vad)
+    stt_adapted, unauthorized_bridge = _build_stt_adapted(vad, ctx)
 
     llm_model = (
         os.environ.get("VOICECODE_OPENAI_MODEL")
@@ -312,11 +372,18 @@ async def entrypoint(ctx: JobContext) -> None:
         userdata=userdata,
         tts_text_transforms=build_agent_session_tts_text_transforms(),
     )
+    if unauthorized_bridge is not None:
+        unauthorized_bridge.session = session
     session.on("user_input_transcribed", _make_stt_handler(userdata))
     session.on("conversation_item_added", _on_conversation_item_dashboard)
     session.on("agent_state_changed", _on_agent_state_dashboard)
-    append_event("pipeline_start", message="VAD → STT → LLM → TTS")
-    logger.info("[voicecode][room] starting AgentSession (VAD → STT → LLM → TTS)")
+    pipe = (
+        "VAD → speaker → STT → LLM → TTS"
+        if unauthorized_bridge is not None
+        else "VAD → STT → LLM → TTS"
+    )
+    append_event("pipeline_start", message=pipe)
+    logger.info("[voicecode][room] starting AgentSession (%s)", pipe)
     await session.start(agent, room=ctx.room)
 
 

@@ -30,6 +30,11 @@ mlx = [
     "phonemizer>=3.3",
     "spacy>=3.7,<4",
 ]
+speaker = [
+    "speechbrain>=1.0.0",
+    "torch>=2.0",
+    "torchaudio>=2.0",
+]
 
 [tool.pytest.ini_options]
 # tests/conftest.py sets VOICECODE_TEST_NETWORK=1 and VOICECODE_TEST_CURSOR=1 by default. Use *_TEST_*=0 to opt out.
