@@ -22,6 +22,7 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 ## 声纹门禁（可选）
 
 - ``uv sync --extra speaker`` 安装 SpeechBrain + PyTorch；``VOICECODE_SPEAKER_VERIFY=1`` 且 ``VOICECODE_OWNER_EMBEDDING_PATH`` 指向登记向量（见 ``scripts/enroll_owner_embedding.py``）。
+- 从官方 Hub 拉 ECAPA 等模型时可设 ``VOICECODE_HF_PROXY=http://127.0.0.1:1087``（见 ``.env.example``）；在 ``load_dotenv`` 之后会写入 ``HTTP_PROXY`` / ``HTTPS_PROXY``。
 - 流程：VAD 切段 → ECAPA 与主人向量比对 → 失败则跳过 STT/LLM，仅播报 ``VOICECODE_SPEAKER_UNAUTHORIZED_TEXT`` 并经 DataChannel ``topic=auth_status`` 推送 ``{"code":403,...}``；成功且在会话头 ``VOICECODE_SPEAKER_TRUST_LOCK_SECONDS`` 秒内则进入 ``VOICECODE_SPEAKER_TRUST_SECONDS`` 秒免比对。
 
 ## STT 识别
@@ -61,6 +62,10 @@ from dotenv import load_dotenv
 
 # Load .env before faster_whisper / huggingface_hub (HF_ENDPOINT mirror for China).
 load_dotenv()
+
+from voice_agent.hf_env import apply_hf_download_env
+
+apply_hf_download_env()
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt

@@ -9,6 +9,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from voice_agent.hf_env import apply_hf_download_env
+
+apply_hf_download_env()
+
 if __name__ == "__main__":
     host = os.environ.get("VOICECODE_HTTP_HOST", "0.0.0.0")
     port = int(os.environ.get("VOICECODE_HTTP_PORT", "8099"))

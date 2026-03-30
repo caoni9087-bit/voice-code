@@ -6,6 +6,17 @@ import logging
 import os
 from pathlib import Path
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except Exception:
+    pass
+
+from voice_agent.hf_env import apply_hf_download_env
+
+apply_hf_download_env()
+
 import numpy as np
 
 from voice_agent.stt_audio import _resample_linear

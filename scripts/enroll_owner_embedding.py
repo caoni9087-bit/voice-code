@@ -15,6 +15,8 @@ import logging
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 logging.basicConfig(level=logging.INFO)
 
 
@@ -26,6 +28,10 @@ def main() -> int:
     if not args.wav.is_file():
         print(f"not a file: {args.wav}", file=sys.stderr)
         return 1
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    from voice_agent.hf_env import apply_hf_download_env
+
+    apply_hf_download_env()
     try:
         from voice_agent.speaker_verifier import SpeakerVerifier
     except ImportError as e:
