@@ -164,6 +164,54 @@ def test_speech_real_edge_tts_returns_mp3(client: TestClient) -> None:
     assert data[:3] == b"ID3" or data[:2] == b"\xff\xfb" or data[:2] == b"\xff\xf3"
 
 
+def test_livekit_token_requires_livekit_credentials(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LIVEKIT_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_API_SECRET", raising=False)
+    r = client.get("/v1/livekit/token")
+    assert r.status_code == 503
+
+
+def test_livekit_token_requires_bridge_api_key_when_set(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LIVEKIT_API_KEY", "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "secretsecretsecretsecretsecret12")
+    monkeypatch.setenv("VOICECODE_API_KEY", "bridge-secret")
+    try:
+        assert client.get("/v1/livekit/token").status_code == 401
+        r = client.get("/v1/livekit/token", headers={"Authorization": "Bearer bridge-secret"})
+        assert r.status_code == 200
+        assert "access_token" in r.json()
+    finally:
+        monkeypatch.delenv("VOICECODE_API_KEY", raising=False)
+
+
+def test_livekit_token_returns_jwt_and_server_url(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LIVEKIT_API_KEY", "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "secretsecretsecretsecretsecret12")
+    monkeypatch.setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+    monkeypatch.delenv("VOICECODE_LIVEKIT_WS_URL", raising=False)
+    monkeypatch.delenv("LIVEKIT_CLIENT_URL", raising=False)
+    monkeypatch.delenv("VOICECODE_PUBLIC_HOST", raising=False)
+
+    r = client.get("/v1/livekit/token", params={"room": "test-room", "identity": "p1", "ttl": 3600})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["room_name"] == "test-room"
+    assert data["participant_identity"] == "p1"
+    assert data["expires_in"] == 3600
+    assert data["server_url"] == "ws://127.0.0.1:7880"
+    assert data["access_token"] == data["token"]
+    assert len(data["access_token"]) > 50
+
+
 def test_auth_required_when_api_key_set(
     client: TestClient,
     openai_upstream_url: str,

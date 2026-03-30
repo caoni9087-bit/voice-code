@@ -8,11 +8,13 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +23,7 @@ from voice_agent.llm.events import NormalizedEvent
 from voice_agent.llm.openai_bridge import normalized_to_openai_json, normalized_to_openai_sse
 from voice_agent.llm.providers.base import StreamChatParams
 from voice_agent.llm.providers.factory import get_llm_provider
+from voice_agent.lan_config import livekit_ws_url_for_clients
 from voice_agent.llm.speech_edge import (
     resolve_edge_voice,
     speed_to_edge_rate,
@@ -62,6 +65,17 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = None
 
 
+class LiveKitTokenResponse(BaseModel):
+    """JWT and metadata for browser / agents-playground to connect to LiveKit over WebSocket."""
+
+    access_token: str = Field(..., description="LiveKit room JWT (Authorization bearer for RTC connect)")
+    token: str = Field(..., description="Same as access_token (alias for clients expecting `token`)")
+    server_url: str = Field(..., description="WebSocket URL clients should use (from lan_config / env)")
+    room_name: str
+    participant_identity: str
+    expires_in: int = Field(..., description="Token TTL in seconds")
+
+
 class SpeechRequest(BaseModel):
     """Subset of OpenAI `Create speech` request; synthesis uses Edge TTS."""
 
@@ -93,6 +107,32 @@ def _check_auth(request: Request) -> None:
     auth = request.headers.get("authorization") or ""
     if auth != f"Bearer {expected}":
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _mint_livekit_room_token(*, room_name: str, identity: str, ttl_seconds: int) -> str:
+    api_key = (os.environ.get("LIVEKIT_API_KEY") or "").strip()
+    api_secret = (os.environ.get("LIVEKIT_API_SECRET") or "").strip()
+    if not api_key or not api_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set to issue LiveKit tokens",
+        )
+    from livekit.api import AccessToken, VideoGrants
+
+    grant = VideoGrants(
+        room_join=True,
+        room=room_name,
+        can_publish=True,
+        can_subscribe=True,
+        can_publish_data=True,
+    )
+    return (
+        AccessToken(api_key, api_secret)
+        .with_identity(identity)
+        .with_grants(grant)
+        .with_ttl(timedelta(seconds=ttl_seconds))
+        .to_jwt()
+    )
 
 
 async def _disconnect_watcher(request: Request, abort: asyncio.Event) -> None:
@@ -329,3 +369,49 @@ async def create_speech(request: Request, body: SpeechRequest) -> Response:
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/v1/livekit/token", response_model=LiveKitTokenResponse)
+async def livekit_token(
+    request: Request,
+    room: str | None = Query(
+        None,
+        description="LiveKit room name; default VOICECODE_LIVEKIT_DEFAULT_ROOM or voicecode",
+    ),
+    identity: str | None = Query(
+        None,
+        description="Participant identity; random client-… if omitted",
+    ),
+    ttl: int | None = Query(
+        None,
+        ge=60,
+        le=86400,
+        description="JWT lifetime in seconds (60–86400); default from VOICECODE_LIVEKIT_TOKEN_TTL_SECONDS or 21600",
+    ),
+) -> LiveKitTokenResponse:
+    """Return a LiveKit access JWT plus the client WebSocket URL so UIs only need the HTTP base + WS URL discovery."""
+    _check_auth(request)
+
+    room_name = (room or os.environ.get("VOICECODE_LIVEKIT_DEFAULT_ROOM") or "voicecode").strip()
+    if not room_name:
+        raise HTTPException(status_code=400, detail="room name must be non-empty")
+
+    ident = (identity or "").strip() or f"client-{uuid.uuid4().hex[:12]}"
+    try:
+        default_ttl = int(os.environ.get("VOICECODE_LIVEKIT_TOKEN_TTL_SECONDS") or "21600")
+    except ValueError:
+        default_ttl = 21600
+    default_ttl = max(60, min(86400, default_ttl))
+    ttl_seconds = ttl if ttl is not None else default_ttl
+    ttl_seconds = max(60, min(86400, ttl_seconds))
+
+    jwt_str = _mint_livekit_room_token(room_name=room_name, identity=ident, ttl_seconds=ttl_seconds)
+    ws_url = livekit_ws_url_for_clients()
+    return LiveKitTokenResponse(
+        access_token=jwt_str,
+        token=jwt_str,
+        server_url=ws_url,
+        room_name=room_name,
+        participant_identity=ident,
+        expires_in=ttl_seconds,
+    )
