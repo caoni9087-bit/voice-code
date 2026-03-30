@@ -20,6 +20,7 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 - ``VOICECODE_TTS_BACKEND=openai`` 且 ``OPENAI_BASE_URL`` 指向本机桥（8099）时，仍使用 **进程内 Edge**（与 ``/v1/audio/speech`` 同源逻辑）；仅当 ``VOICECODE_TTS_USE_REMOTE_OPENAI=1`` 或 base 为 ``api.openai.com`` / Azure OpenAI 时，Worker 才用 **HTTP OpenAI TTS**。
 - **macOS 默认**整栈 ``mlx-audio`` STT+TTS：HF 模型用 ``VOICECODE_MLX_TTS_MODEL`` 或通用 ``VOICECODE_TTS_MODEL``（默认 ``mlx-community/Kokoro-82M-bf16``）；设 ``VOICECODE_WHISPER_BACKEND=faster`` 可退回 faster-whisper + Edge/远程 TTS 策略。
 - **LLM→TTS 文本**：``AgentSession`` 使用 ``tts_text_transforms``：先替换 Markdown 代码块为占位口语，再 ``filter_markdown`` / ``filter_emoji``（见 ``voice_agent/tts_text_stream.py``）；HTTP ``/v1/audio/speech`` 用 ``sync_normalize_for_tts``（可关 ``VOICECODE_TTS_HTTP_NORMALIZE=0``）。
+- **TTS 语种**：默认按 **每句** Whisper 的 ``language`` 选 Kokoro / Qwen3 / Edge 的语音与 ``lang_code``（``voice_agent/tts_locale_map.py``）；若需整段会话锁一种音色，设 ``VOICECODE_TTS_STICKY_SESSION_LANGUAGE=1``。
 
 ## 声纹门禁（可选）
 
@@ -256,6 +257,26 @@ def _register_room_pipeline_logging(ctx: JobContext) -> None:
             )
 
 
+def _tts_sticky_session_language() -> bool:
+    """If True, keep the first Whisper language tag for the whole room session (legacy).
+
+    Default is False: each final STT updates ``last_user_language`` from Whisper so TTS tracks
+    the detected locale. Set ``VOICECODE_TTS_STICKY_SESSION_LANGUAGE=1`` to lock one language.
+    ``VOICECODE_TTS_DYNAMIC_USER_LANGUAGE=0`` is treated as sticky (backward compatible).
+    """
+    if os.environ.get("VOICECODE_TTS_STICKY_SESSION_LANGUAGE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True
+    dyn = os.environ.get("VOICECODE_TTS_DYNAMIC_USER_LANGUAGE", "").strip().lower()
+    if dyn in ("0", "false", "no", "off"):
+        return True
+    return False
+
+
 def _make_stt_handler(
     userdata: VoicecodeSessionUserdata,
 ) -> Callable[[UserInputTranscribedEvent], None]:
@@ -266,17 +287,10 @@ def _make_stt_handler(
         if not ev.is_final:
             return
         if ev.language is not None:
-            # Default: sticky session language so TTS voice does not jump when STT language jitters
-            # between turns. Set VOICECODE_TTS_DYNAMIC_USER_LANGUAGE=1 to update every final (old behavior).
-            dynamic_lang = os.environ.get("VOICECODE_TTS_DYNAMIC_USER_LANGUAGE", "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-                "on",
-            )
-            if dynamic_lang or userdata.last_user_language is None:
+            sticky = _tts_sticky_session_language()
+            if (not sticky) or userdata.last_user_language is None:
                 userdata.last_user_language = str(ev.language)
-                logger.info("[voicecode][lang] session user language=%s", userdata.last_user_language)
+                logger.info("[voicecode][lang] TTS locale from STT=%s", userdata.last_user_language)
             else:
                 logger.debug(
                     "[voicecode][lang] sticky session language=%s (STT reported %s; ignored for TTS routing)",
