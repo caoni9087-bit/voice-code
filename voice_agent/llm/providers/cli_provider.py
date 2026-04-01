@@ -5,6 +5,10 @@ Messages are supplied by callers (e.g. ``llm_server`` ``POST /v1/chat/completion
 If ``CURSOR_API_KEY`` / ``CTI_CURSOR_API_KEY`` is unset, inherited ``CURSOR_API_KEY`` and ``OPENAI_API_KEY``
 are stripped from the subprocess env so local ``agent`` session auth applies (same as TypeScript
 ``buildSubprocessEnv`` + optional key block).
+
+**Proxy (Codex parity):** ``VOICECODE_CURSOR_PROXY`` or ``CTI_PROXY``, default ``http://127.0.0.1:1087``, applied to
+the child ``HTTP_PROXY`` / ``HTTPS_PROXY`` / ``ALL_PROXY`` (and lowercase). The worker's ``OPENAI_BASE_URL`` pointing
+at the local bridge (8099) is **not** passed to ``agent`` so the CLI does not treat the bridge as an upstream API.
 """
 
 from __future__ import annotations
@@ -23,6 +27,100 @@ from voice_agent.llm.mapping import map_cursor_ndjson_line
 from voice_agent.llm.providers.base import LLMProvider, StreamChatParams
 
 logger = logging.getLogger("voice_agent.llm.cli")
+
+# Subprocess HTTP(S) proxy when ``VOICECODE_LLM_BACKEND=cli`` (same defaults as Codex / ``CTI_PROXY``).
+DEFAULT_CURSOR_PROXY = "http://127.0.0.1:1087"
+
+_CURSOR_PARENT_ENV_KEYS: tuple[str, ...] = (
+    "CTI_PROXY",
+    "VOICECODE_CURSOR_PROXY",
+    "CTI_CURSOR_MODEL",
+    "VOICECODE_CURSOR_MODEL",
+    "VOICECODE_CURSOR_EXECUTABLE",
+    "CTI_CURSOR_EXECUTABLE",
+    "CTI_CURSOR_API_KEY",
+    "CURSOR_API_KEY",
+)
+
+
+def resolve_cursor_proxy() -> str:
+    """``VOICECODE_CURSOR_PROXY`` → ``CTI_PROXY`` → :data:`DEFAULT_CURSOR_PROXY`."""
+    for k in ("VOICECODE_CURSOR_PROXY", "CTI_PROXY"):
+        raw = (os.environ.get(k) or "").strip()
+        if raw:
+            return raw
+    return DEFAULT_CURSOR_PROXY
+
+
+def log_cursor_parent_env() -> None:
+    """Log process env vars that influence Cursor ``agent`` (llm_server / shell before subprocess)."""
+    seen: set[str] = set()
+    parts: list[str] = []
+    for k in _CURSOR_PARENT_ENV_KEYS:
+        if k in seen:
+            continue
+        seen.add(k)
+        if k not in os.environ:
+            continue
+        v = os.environ[k]
+        if any(x in k for x in ("KEY", "SECRET", "TOKEN", "PASSWORD")):
+            parts.append(f"{k}=(set,len={len(v)})")
+        else:
+            parts.append(f"{k}={v!r}")
+    logger.info(
+        "cli_cursor: parent process env (relevant): %s",
+        " | ".join(parts) if parts else "(no matching keys in os.environ)",
+    )
+
+
+def log_cursor_child_env_effective(env: dict[str, str]) -> None:
+    proxy = resolve_cursor_proxy()
+    logger.info(
+        "cli_cursor: effective proxy chain → subprocess HTTP(S)_PROXY=%r (VOICECODE_CURSOR_PROXY / CTI_PROXY / default)",
+        proxy,
+    )
+    keys_order = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "OPENAI_BASE_URL",
+        "CURSOR_API_KEY",
+        "OPENAI_API_KEY",
+        "VOICECODE_LLM_BRIDGE_SESSION_ID",
+    ]
+    parts: list[str] = []
+    for k in keys_order:
+        if k not in env:
+            continue
+        if k in ("CURSOR_API_KEY", "OPENAI_API_KEY"):
+            v = env.get(k)
+            parts.append(f"{k}={'(unset)' if not v else '(set, hidden)'}")
+        else:
+            parts.append(f"{k}={env[k]!r}")
+    logger.info("cli_cursor: subprocess env (effective overrides): %s", " | ".join(parts))
+
+
+def build_cursor_child_env() -> dict[str, str]:
+    """
+    Environment for the ``agent`` subprocess: HTTP(S) proxy (Codex parity) and no inherited local bridge URL.
+
+    If ``OPENAI_BASE_URL`` points at ``127.0.0.1`` / ``localhost`` (voice worker bridge), it is removed so the
+    CLI does not send traffic to ``llm_server``.
+    """
+    log_cursor_parent_env()
+    env = os.environ.copy()
+    ob = (os.environ.get("OPENAI_BASE_URL") or "").strip().lower()
+    if ob and ("127.0.0.1" in ob or "localhost" in ob):
+        env.pop("OPENAI_BASE_URL", None)
+    proxy = resolve_cursor_proxy()
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[k] = proxy
+    return env
 
 
 def _resolve_agent_path() -> str:
@@ -67,6 +165,7 @@ class CliCursorProvider(LLMProvider):
         if params.working_directory:
             args.extend(["--workspace", params.working_directory])
 
+        # CTI_CURSOR_MODEL → VOICECODE_CURSOR_MODEL → request ``model`` (worker often sends DOUBAO ep-…; set env to override).
         model = os.environ.get("CTI_CURSOR_MODEL") or os.environ.get("VOICECODE_CURSOR_MODEL") or params.model
         if model and not str(model).lower().startswith("claude"):
             args.extend(["--model", str(model)])
@@ -81,7 +180,7 @@ class CliCursorProvider(LLMProvider):
         args.append("--")
         args.append(prompt)
 
-        env = os.environ.copy()
+        env = build_cursor_child_env()
         api_key = os.environ.get("CTI_CURSOR_API_KEY") or os.environ.get("CURSOR_API_KEY")
         if api_key:
             env["CURSOR_API_KEY"] = api_key
@@ -94,6 +193,8 @@ class CliCursorProvider(LLMProvider):
         t0 = time.perf_counter()
         # Let operators correlate subprocess logs with HTTP bridge session (new id each llm_server process).
         env["VOICECODE_LLM_BRIDGE_SESSION_ID"] = params.session_id
+        logger.info("cli_cursor: appended VOICECODE_LLM_BRIDGE_SESSION_ID=%r for subprocess", params.session_id)
+        log_cursor_child_env_effective(env)
 
         proc = await asyncio.create_subprocess_exec(
             self._agent_path,

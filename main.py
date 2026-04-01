@@ -11,7 +11,7 @@ LiveKit voice agent worker (STT/TTS: **macOS 默认 mlx-audio**；其它平台�
 
 - ``OPENAI_BASE_URL`` — e.g. ``http://127.0.0.1:8099/v1``
 - ``OPENAI_API_KEY`` — e.g. ``sk-local``
-- ``VOICECODE_LLM_HTTP_READ_TIMEOUT`` — optional seconds for **streaming read** to ``llm_server`` (default **600** when base URL is localhost, else **120**). LiveKit’s OpenAI plugin defaults to a **5s** read, which breaks **Codex** / long CLI turns.
+- ``VOICECODE_LLM_HTTP_READ_TIMEOUT`` — optional seconds for **streaming read** to ``llm_server`` (default **600** when base URL is localhost, else **120**). LiveKit’s OpenAI plugin defaults to a **5s** read, which breaks **Codex** / **Cursor ``agent`` (cli)** / long CLI turns; set explicitly (e.g. **1800**) for Codex or ``cli`` backend.
 - ``VOICECODE_LLM_BRIDGE_SESSION_ID`` — optional；未设时 **每次启动 llm_server** 生成新的 ``bridge-<hex>``，作为默认 ``session_id``（写入 CLI 子进程环境 ``VOICECODE_LLM_BRIDGE_SESSION_ID``，便于日志对齐）；请求体仍可传 ``session_id`` 覆盖。
 
 ## TTS
@@ -70,12 +70,14 @@ from dotenv import load_dotenv
 # Load repo-root .env before faster_whisper / huggingface_hub (HF_ENDPOINT mirror for China).
 # Explicit path avoids silent miss when the worker's cwd is not the repo root.
 _ENV_FILE = Path(__file__).resolve().parent / ".env"
-# False = no variable loaded (missing file); True = at least one key applied. Does **not** override
-# existing process env vars unless you pass override=True — shell `export` wins over `.env`.
-_DOTENV_LOADED = load_dotenv(_ENV_FILE)
+# override=True: repo `.env` is the source of truth over pre-existing process env (shell exports).
+# Return value: False = missing/unreadable file; True = file read (may apply zero keys if empty).
+_DOTENV_LOADED = load_dotenv(_ENV_FILE, override=True)
 
+from voice_agent.espeak_data_env import apply_espeak_data_path_env
 from voice_agent.hf_env import apply_hf_download_env
 
+apply_espeak_data_path_env()
 apply_hf_download_env()
 
 
@@ -365,9 +367,8 @@ def _log_speaker_verify_env_diagnostic() -> None:
     """
     Log why speaker gate is on/off: compare ``.env`` file text vs process ``os.environ``.
 
-    ``load_dotenv`` defaults to **not** overriding variables already set in the environment
-    (e.g. ``export VOICECODE_SPEAKER_VERIFY=1`` in the shell), which often explains
-    "``.env`` says 0 but gate still enabled".
+    We load with ``override=True`` so file values win; if file and process still differ, the key
+    may be missing from ``.env`` or something mutated ``os.environ`` after ``load_dotenv``.
     """
     key = "VOICECODE_SPEAKER_VERIFY"
     proc_raw = os.environ.get(key)
@@ -390,8 +391,7 @@ def _log_speaker_verify_env_diagnostic() -> None:
         if file_raw.strip() != proc_raw.strip():
             logger.warning(
                 "[voicecode][speaker] env diagnostic: process %s differs from value in %s — "
-                "if you expected the file to win, unset the variable in the shell or pass "
-                "load_dotenv(..., override=True). Current process value controls the gate.",
+                "unexpected after load_dotenv(override=True); check for code mutating os.environ.",
                 key,
                 _ENV_FILE,
             )

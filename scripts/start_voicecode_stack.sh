@@ -7,7 +7,29 @@
 #   3) Agent worker：main.py dev（连接 LiveKit，跑 STT/LLM/TTS）
 #
 # 用法：bash scripts/start_voicecode_stack.sh
+#
+# 环境变量：首次运行会用 env -i 清空父 shell 继承的所有变量，仅保留 HOME/PATH 等运行
+# bash、docker、uv 所需的最小集合，再 source .env。这样交互里误 export 的配置不会压过
+# 仓库 .env；需要自定义的代理、DOCKER_HOST 等请写进 .env。
 set -euo pipefail
+
+if [[ -z "${VOICECODE_STACK_CLEAN_ENV:-}" ]]; then
+  export VOICECODE_STACK_CLEAN_ENV=1
+  exec env -i \
+    HOME="${HOME}" \
+    USER="${USER:-$(id -un)}" \
+    LOGNAME="${LOGNAME:-${USER:-$(id -un)}}" \
+    SHELL="${SHELL:-/bin/bash}" \
+    PATH="${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}" \
+    LANG="${LANG:-}" \
+    LC_ALL="${LC_ALL:-}" \
+    LC_CTYPE="${LC_CTYPE:-}" \
+    TERM="${TERM:-dumb}" \
+    TMPDIR="${TMPDIR:-/tmp}" \
+    VOICECODE_STACK_CLEAN_ENV=1 \
+    bash "$0" "$@"
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p .logs
@@ -52,9 +74,6 @@ fi
 if [[ -f .logs/agent.pid ]] && kill -0 "$(cat .logs/agent.pid)" 2>/dev/null; then
   echo "[3/3] agent worker: 已在运行 PID $(cat .logs/agent.pid)"
 else
-  # Shell 里若曾 export VOICECODE_SPEAKER_VERIFY=1，会压过 main.py 里 load_dotenv（override=False）。
-  # 先 unset，再由 Python 从 .env 加载，避免子进程声纹开关与文件不一致。
-  unset VOICECODE_SPEAKER_VERIFY || true
   nohup uv run python main.py dev >>.logs/agent.log 2>&1 &
   echo $! >.logs/agent.pid
   echo "[3/3] agent worker: PID $(cat .logs/agent.pid) (uv run python main.py dev)"

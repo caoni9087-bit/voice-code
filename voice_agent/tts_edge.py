@@ -18,6 +18,8 @@ from livekit.agents._exceptions import APIError
 from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
 from livekit.agents.utils import shortuuid
 
+from voice_agent.tts_input_log import log_tts_input
+
 logger = logging.getLogger("voice_agent.tts.edge")
 
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
@@ -56,6 +58,7 @@ class _EdgeChunkedStream(tts.ChunkedStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         tts_self: EdgeTTS = self._tts  # type: ignore[assignment]
         text = self.input_text.strip()
+        log_tts_input(backend="edge-tts", text=text)
         if not text:
             output_emitter.initialize(
                 request_id=shortuuid(),

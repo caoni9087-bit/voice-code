@@ -9,10 +9,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # huggingface_hub reads HF_ENDPOINT when first imported; load .env before faster_whisper.
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
+from voice_agent.espeak_data_env import apply_espeak_data_path_env
 from voice_agent.hf_env import apply_hf_download_env
 
+apply_espeak_data_path_env()
 apply_hf_download_env()
 
 # Default: run full integration tests (Edge TTS, HF, etc.). Opt out: VOICECODE_TEST_NETWORK=0 in shell or .env

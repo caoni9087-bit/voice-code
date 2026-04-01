@@ -30,7 +30,9 @@ from livekit.agents._exceptions import APIError
 from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
 from livekit.agents.utils import shortuuid
 
+from voice_agent.espeak_data_env import apply_espeak_data_path_env
 from voice_agent.mlx_inference_lock import MLX_GPU_LOCK
+from voice_agent.tts_input_log import log_tts_input
 from voice_agent.tts_mlx_kind import (
     MLX_TTS_KIND_QWEN3,
     merge_mlx_generate_kwargs,
@@ -99,6 +101,7 @@ class MlxAudioTTS(tts.TTS):
     ) -> None:
         if sys.platform != "darwin":
             raise RuntimeError("mlx-audio TTS only runs on macOS (Apple Silicon).")
+        apply_espeak_data_path_env()
         _patch_misaki_espeak_phonemizer_compat()
         try:
             import mlx_audio  # noqa: F401
@@ -195,6 +198,7 @@ class _MlxAudioChunkedStream(tts.ChunkedStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         tts_self: MlxAudioTTS = self._tts  # type: ignore[assignment]
         raw = self.input_text.strip()
+        log_tts_input(backend="mlx-audio", text=raw)
         if not raw:
             output_emitter.initialize(
                 request_id=shortuuid(),
@@ -266,6 +270,7 @@ async def synthesize_mlx_tts_to_wav_bytes(text: str) -> bytes:
 
     def _pcm_and_sr() -> tuple[bytes, int]:
         tts = _get_http_mlx_tts()
+        log_tts_input(backend="mlx-audio-http", text=text.strip())
         model = tts._get_model()
         chunks: list[np.ndarray] = []
         sr_out = tts._sample_rate

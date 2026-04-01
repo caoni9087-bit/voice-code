@@ -11,10 +11,13 @@ import uvicorn
 from dotenv import load_dotenv
 from uvicorn.config import LOGGING_CONFIG
 
-load_dotenv()
+_ENV_FILE = Path(__file__).resolve().parent / ".env"
+load_dotenv(_ENV_FILE, override=True)
 
+from voice_agent.espeak_data_env import apply_espeak_data_path_env
 from voice_agent.hf_env import apply_hf_download_env
 
+apply_espeak_data_path_env()
 apply_hf_download_env()
 
 
