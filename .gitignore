@@ -13,12 +13,28 @@ wheels/
 
 # Local env (secrets)
 .env
+.env.*
+!.env.example
+
+# Credential material / local auth exports
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+*.token
+*credentials*.json
+*secret*.json
 
 # Local speaker / voiceprint embedding (ECAPA enroll)
 owner.npy
+*.npy
 
 # start_voicecode_stack.sh logs & pid files
 .logs/
+*.log
+*.pid
 
 # Intermediate / exported audio (TTS/STT, captures); do not commit binaries
 *.wav
